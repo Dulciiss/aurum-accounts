@@ -1,25 +1,20 @@
-        const fs = require('fs');
-        const path = require('path');
-        const { exec, execFile, spawn } = require('child_process');
-        const { ipcRenderer, clipboard } = require('electron');
-        const https = require('https');
-        const { BrowserWindow, shell, dialog, app: remoteApp } = require('@electron/remote');
+window.aurumPlatform.ready.then(() => {
+        const platform = window.aurumPlatform;
+        window.addEventListener('aurum-platform-error', event => {
+            const { error, operation } = event.detail || {};
+            console.error(`No se pudo completar la operación de plataforma "${operation}":`, error);
+            if (operation && operation.startsWith('save ')) {
+                showNeonNotification(t('dataSaveError'));
+            }
+        });
 
-        // ---------- Definición segura de la ruta en AppData ----------
-        let userDataPath;
-        try {
-            const currentApp = remoteApp || require('@electron/remote').app || require('electron').app;
-            userDataPath = currentApp.getPath('userData');
-        } catch (e) {
-            userDataPath = path.join(process.env.APPDATA || (process.platform == 'darwin' ? process.env.HOME + '/Library/Application Support' : process.env.HOME + "/.local/share"), 'league-accounts');
+        function syncDocumentVisibility() {
+            document.documentElement.classList.toggle('document-hidden', document.hidden);
         }
+        document.addEventListener('visibilitychange', syncDocumentVisibility);
+        syncDocumentVisibility();
 
-        if (!fs.existsSync(userDataPath)) {
-            fs.mkdirSync(userDataPath, { recursive: true });
-        }
-
-        const dataPath = path.join(userDataPath, 'accounts.json');
-        const settingsPath = path.join(userDataPath, 'settings.json');
+        const dataPath = `${platform.dataDirectory}\\accounts.json`;
 
         // Todos los textos de la interfaz viven en js/translations.js (t() los lee según el idioma activo).
 
@@ -71,8 +66,9 @@
 
         function loadSettings() {
             try {
-                if (fs.existsSync(settingsPath)) {
-                    const loaded = { ...DEFAULT_SETTINGS, ...JSON.parse(fs.readFileSync(settingsPath, 'utf-8')) };
+                const contents = platform.readDocument('settings.json');
+                if (contents) {
+                    const loaded = { ...DEFAULT_SETTINGS, ...JSON.parse(contents) };
                     loaded.viewMode = loaded.viewMode === 'list' ? 'list' : 'grid';
                     loaded.activeView = loaded.activeView === 'friends' ? 'friends' : 'accounts';
                     loaded.friendRivals = Array.isArray(loaded.friendRivals) ? loaded.friendRivals
@@ -105,9 +101,7 @@
         }
 
         function saveSettings() {
-            const tempPath = settingsPath + '.tmp';
-            fs.writeFileSync(tempPath, JSON.stringify(settings, null, 4));
-            fs.renameSync(tempPath, settingsPath);
+            return platform.writeDocument('settings.json', JSON.stringify(settings, null, 4));
         }
 
         let settings = loadSettings();
@@ -207,8 +201,8 @@
         document.addEventListener('pointerdown', resumeChristmasMusicAfterInteraction, true);
         document.addEventListener('keydown', resumeChristmasMusicAfterInteraction, true);
 
-        ipcRenderer.on('christmas:stop-music', stopChristmasMusic);
-        ipcRenderer.on('christmas:resume-music', () => {
+        platform.on('christmas:stop-music', stopChristmasMusic);
+        platform.on('christmas:resume-music', () => {
             if (settings.christmasTheme && !window.aurumSoundboard.getState().muted) {
                 startChristmasMusic().catch(error => {
                     console.warn('La reproducción navideña requiere interacción del usuario:', error);
@@ -571,11 +565,30 @@
             maxBtn.title = label;
             maxBtn.setAttribute('aria-label', label);
         }
-        document.getElementById('tb-min').addEventListener('click', () => ipcRenderer.send('win:minimize'));
-        document.getElementById('tb-max').addEventListener('click', () => ipcRenderer.send('win:toggle-maximize'));
-        document.getElementById('tb-close').addEventListener('click', () => ipcRenderer.send('win:close'));
-        ipcRenderer.on('win:state', (_e, state) => applyWindowState(state));
-        try { applyWindowState(ipcRenderer.sendSync('win:get-state')); } catch (e) { /* sin estado inicial */ }
+        function sendWindowCommand(channel) {
+            Promise.resolve(platform.send(channel)).catch(error => {
+                console.error(`No se pudo ejecutar el control de ventana "${channel}":`, error);
+            });
+        }
+        document.getElementById('tb-min').addEventListener('click', () => sendWindowCommand('win:minimize'));
+        document.getElementById('tb-max').addEventListener('click', () => sendWindowCommand('win:toggle-maximize'));
+        document.getElementById('tb-close').addEventListener('click', () => sendWindowCommand('win:close'));
+        const titlebar = document.getElementById('titlebar');
+        if (platform.isTauri) {
+            titlebar.addEventListener('mousedown', event => {
+                if (event.button !== 0 || event.target.closest('.titlebar-controls')) return;
+                platform.startWindowDragging().catch(error => {
+                    console.error('No se pudo arrastrar la ventana:', error);
+                });
+            });
+            titlebar.addEventListener('dblclick', event => {
+                if (!event.target.closest('.titlebar-controls')) sendWindowCommand('win:toggle-maximize');
+            });
+        }
+        platform.on('win:state', (_e, state) => applyWindowState(state));
+        platform.windowState().then(applyWindowState).catch(error => {
+            console.error('No se pudo consultar el estado de la ventana:', error);
+        });
 
         // ---------- Utilidades de cuentas ----------
         // ---------- Regiones (lista única para toda la app) ----------
@@ -702,85 +715,219 @@
             }, -1) + 1;
         }
 
-        // Cifra con safeStorage (main.js). Devuelve true si quedó cifrada.
-        function setAccountPassword(acc, plain) {
-            let enc = null;
-            try { enc = ipcRenderer.sendSync('secure:encrypt', plain); } catch (e) { enc = null; }
-            if (enc) {
-                acc.passwordEnc = enc;
-                delete acc.password;
-                return true;
-            }
-            acc.password = plain; // sin cifrado disponible: se queda como estaba
-            delete acc.passwordEnc;
-            return false;
+        const passwordMigrations = new Map();
+        let accountWriteQueue = Promise.resolve();
+        let accountsRecovered = !!platform.accountsRecovered;
+        let legacyPasswordsUnencrypted = false;
+
+        function legacyPasswordMigrationKey(account) {
+            const loginUser = String(account.loginUser || '').trim().toLocaleLowerCase();
+            const riotId = String(account.riotId || '').trim().toLocaleLowerCase();
+            return loginUser || riotId
+                ? [loginUser, String(account.region || '').trim().toLocaleLowerCase(), riotId].join('\u001f')
+                : `id:${account.id}`;
         }
 
-        function getAccountPassword(acc) {
-            if (acc.passwordEnc) {
-                try {
-                    const plain = ipcRenderer.sendSync('secure:decrypt', acc.passwordEnc);
-                    if (plain !== null) return plain;
-                } catch (e) { /* cae al texto plano si existe */ }
-            }
-            return acc.password || '';
-        }
-
-        // Escritura segura de accounts.json: se escribe en un archivo temporal y se renombra (reemplazo
-        // atómico), y antes se guarda una copia de la última versión válida en accounts.json.bak.
-        // Así un corte de luz o un cierre a mitad de escritura no puede dejarte sin cuentas.
-        const backupPath = dataPath + '.bak';
-        let accountsRecovered = false;
-
-        function parseAccountsFile(filePath) {
+        async function setAccountPassword(acc, plain) {
+            if (!plain) throw new Error(t('secureStorageUnavailable'));
+            let credential;
             try {
-                const parsed = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
-                return Array.isArray(parsed) ? parsed : null;
-            } catch (e) {
-                return null;
+                credential = await platform.storePassword(acc.id, plain);
+            } catch (cause) {
+                const error = new Error(t('secureStorageUnavailable'), { cause });
+                error.code = 'SAFE_STORAGE_UNAVAILABLE';
+                throw error;
             }
+            acc.credentialStorage = credential;
+            delete acc.passwordEnc;
+            delete acc.password;
+            return true;
         }
 
         function writeAccounts(accounts) {
-            try {
-                const current = fs.existsSync(dataPath) ? parseAccountsFile(dataPath) : null;
-                // No se sustituye una copia buena por una lista vacía
-                if (current && (current.length > 0 || !fs.existsSync(backupPath))) fs.copyFileSync(dataPath, backupPath);
-            } catch (e) {
-                console.error('No se pudo crear la copia de seguridad de accounts.json', e);
+            if (!Array.isArray(accounts)) {
+                return Promise.reject(new TypeError('The account document must be an array.'));
             }
-            const tmpPath = dataPath + '.tmp';
-            fs.writeFileSync(tmpPath, JSON.stringify(accounts, null, 4));
-            fs.renameSync(tmpPath, dataPath);
-        }
-
-        // Aparta un accounts.json dañado (no se borra: así se puede intentar rescatar a mano)
-        function setAsideCorruptAccounts() {
+            if (accounts.some(account => account && typeof account.password === 'string' && account.password.length > 0)) {
+                const error = new Error(t('secureStorageUnavailable'));
+                error.code = 'SAFE_STORAGE_UNAVAILABLE';
+                return Promise.reject(error);
+            }
+            let serialized;
+            let nextAccounts;
             try {
-                fs.renameSync(dataPath, path.join(userDataPath, `accounts.corrupt-${Date.now()}.json`));
-            } catch (e) { /* si no se puede apartar, se deja donde está */ }
+                serialized = JSON.stringify(accounts, null, 4);
+                nextAccounts = JSON.parse(serialized);
+            } catch (error) {
+                return Promise.reject(error);
+            }
+
+            const operation = accountWriteQueue.catch(() => {}).then(async () => {
+                let previousAccounts;
+                try {
+                    const previousContents = platform.readDocument('accounts.json');
+                    const parsed = previousContents ? JSON.parse(previousContents) : [];
+                    if (!Array.isArray(parsed)) throw new TypeError('The saved account document is not an array.');
+                    previousAccounts = parsed;
+                } catch (error) {
+                    console.error('No se pudieron leer las cuentas anteriores; se omite la limpieza del keyring:', error);
+                }
+
+                const saved = await platform.writeDocument('accounts.json', serialized);
+                if (saved !== true) {
+                    if (previousAccounts) {
+                        const previousIds = new Set(previousAccounts.map(account => account && account.id).filter(Boolean));
+                        const unsavedIds = [...new Set(nextAccounts
+                            .map(account => account && account.id)
+                            .filter(id => id && !previousIds.has(id)))];
+                        for (const accountId of unsavedIds) {
+                            try {
+                                await platform.deletePassword(accountId);
+                            } catch (error) {
+                                console.error(`No se pudo limpiar la credencial no persistida de ${accountId}:`, error);
+                            }
+                        }
+                    }
+                    return false;
+                }
+
+                if (!previousAccounts) return true;
+                const retainedIds = new Set(nextAccounts
+                    .filter(account => account && account.credentialStorage === 'os-keyring')
+                    .map(account => account.id)
+                    .filter(Boolean));
+                const candidateIds = [...new Set([...previousAccounts, ...nextAccounts]
+                    .map(account => account && account.id)
+                    .filter(id => id && !retainedIds.has(id)))];
+                let cleanupFailed = false;
+                for (const accountId of candidateIds) {
+                    try {
+                        await platform.deletePassword(accountId);
+                    } catch (error) {
+                        cleanupFailed = true;
+                        console.error(`No se pudo eliminar la credencial huérfana ${accountId} del keyring:`, error);
+                    }
+                }
+                if (cleanupFailed) showNeonNotification(t('credentialCleanupError'));
+                return true;
+            });
+            accountWriteQueue = operation.then(() => undefined, () => undefined);
+            return operation;
         }
 
-        // Si accounts.json está dañado, recupera la última copia buena; devuelve null si no hay
-        function restoreAccountsBackup() {
-            const backup = fs.existsSync(backupPath) ? parseAccountsFile(backupPath) : null;
-            if (!backup) return null;
-            setAsideCorruptAccounts();
-            fs.copyFileSync(backupPath, dataPath);
-            accountsRecovered = true;
-            return backup;
+        async function migrateLegacyPassword(account, plain) {
+            const { id: accountId } = account;
+            const migrationKey = legacyPasswordMigrationKey(account);
+            if (passwordMigrations.has(migrationKey)) return passwordMigrations.get(migrationKey);
+            const migration = (async () => {
+                try {
+                    const credential = await platform.storePassword(accountId, plain);
+                    const raw = platform.readDocument('accounts.json');
+                    const latest = raw ? JSON.parse(raw) : [];
+                    const savedAccount = Array.isArray(latest) && (
+                        latest.find(item => item && item.id === accountId)
+                        || latest.find(item => item && !item.id && item.password === plain
+                            && (account.loginUser || account.riotId)
+                            && legacyPasswordMigrationKey({ ...item, id: accountId }) === migrationKey)
+                    );
+                    if (!savedAccount || savedAccount.password !== plain) return false;
+                    if (!savedAccount.id) savedAccount.id = accountId;
+                    savedAccount.credentialStorage = credential;
+                    delete savedAccount.password;
+                    if (await writeAccounts(latest) === false) throw new Error(t('dataSaveError'));
+                    return true;
+                } catch (error) {
+                    legacyPasswordsUnencrypted = true;
+                    console.error('No se pudo migrar una contraseña antigua al almacén seguro:', error);
+                    showNeonNotification(t('secureStorageUnavailable'));
+                    return false;
+                }
+            })();
+            passwordMigrations.set(migrationKey, migration);
+            try {
+                return await migration;
+            } finally {
+                if (passwordMigrations.get(migrationKey) === migration) passwordMigrations.delete(migrationKey);
+            }
+        }
+
+        function requestLegacyPassword() {
+            const modal = document.getElementById('legacy-password-modal');
+            const form = document.getElementById('legacy-password-form');
+            const input = document.getElementById('legacy-password-input');
+            const cancel = document.getElementById('legacy-password-cancel');
+
+            return new Promise(resolve => {
+                const finish = value => {
+                    modal.style.display = 'none';
+                    modal.setAttribute('aria-hidden', 'true');
+                    input.value = '';
+                    form.removeEventListener('submit', onSubmit);
+                    cancel.removeEventListener('click', onCancel);
+                    modal.removeEventListener('click', onBackdropClick);
+                    modal.removeEventListener('keydown', onKeyDown);
+                    resolve(value);
+                };
+                const onSubmit = event => {
+                    event.preventDefault();
+                    finish(input.value);
+                };
+                const onCancel = () => finish(null);
+                const onBackdropClick = event => {
+                    if (event.target === modal) onCancel();
+                };
+                const onKeyDown = event => {
+                    if (event.key === 'Escape') {
+                        event.preventDefault();
+                        onCancel();
+                    }
+                };
+
+                form.addEventListener('submit', onSubmit);
+                cancel.addEventListener('click', onCancel);
+                modal.addEventListener('click', onBackdropClick);
+                modal.addEventListener('keydown', onKeyDown);
+                modal.setAttribute('aria-hidden', 'false');
+                modal.style.display = 'flex';
+                input.focus();
+            });
+        }
+
+        async function getAccountPassword(acc) {
+            const password = await platform.getPassword(acc.id);
+            if (password) return password;
+            if (acc.passwordEnc || acc.credentialStorage) {
+                const entered = await requestLegacyPassword();
+                if (!entered) return '';
+                await setAccountPassword(acc, entered);
+                const accounts = readAccounts();
+                const savedAccount = accounts.find(account => account.id === acc.id);
+                if (savedAccount) {
+                    savedAccount.credentialStorage = acc.credentialStorage;
+                    delete savedAccount.passwordEnc;
+                    delete savedAccount.password;
+                    if (!await writeAccounts(accounts)) throw new Error(t('dataSaveError'));
+                }
+                return entered;
+            }
+            if (acc.password) {
+                const legacyPassword = acc.password;
+                await migrateLegacyPassword(acc, legacyPassword);
+                return legacyPassword;
+            }
+            return '';
         }
 
         // Lee accounts.json y migra el formato antiguo (sin id, notas, contraseñas en claro)
         function readAccounts() {
-            if (!fs.existsSync(dataPath)) return [];
+            const contents = platform.readDocument('accounts.json');
+            if (!contents) return [];
             let accounts;
             try {
-                accounts = JSON.parse(fs.readFileSync(dataPath, 'utf-8'));
+                accounts = JSON.parse(contents);
             } catch (e) {
                 console.error('accounts.json no es un JSON válido', e);
-                accounts = restoreAccountsBackup();
-                if (!accounts) { setAsideCorruptAccounts(); return []; }
+                return [];
             }
             if (!Array.isArray(accounts)) return [];
 
@@ -803,9 +950,16 @@
                     delete acc.note;
                     changed = true;
                 }
-                if (acc.password && !acc.passwordEnc && setAccountPassword(acc, acc.password)) changed = true;
+                if (acc.password && !acc.passwordEnc) {
+                    const legacyPassword = acc.password;
+                    void migrateLegacyPassword(acc, legacyPassword);
+                }
             });
-            if (changed) writeAccounts(accounts);
+            if (changed && !accounts.some(account => account && typeof account.password === 'string' && account.password.length > 0)) {
+                writeAccounts(accounts);
+            } else if (changed && legacyPasswordsUnencrypted) {
+                console.error('Se omitió la escritura de accounts.json para no volver a guardar contraseñas sin cifrar.');
+            }
             return accounts;
         }
 
@@ -856,34 +1010,25 @@
             return `https://op.gg/lol/summoners/${region}/${encodeURIComponent(name)}-${encodeURIComponent(tag)}`;
         }
 
-        // GET con Node (sin CORS), siguiendo redirecciones
+        // Solicitudes públicas a través del puente nativo (sin exponer Node al renderer).
         function httpGetText(url, redirects = 0) {
-            return new Promise((resolve, reject) => {
-                const req = https.get(url, {
-                    headers: {
-                        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-                        'Accept': 'text/html,application/xhtml+xml',
-                        'Accept-Language': 'en-US,en;q=0.9'
-                    },
-                    timeout: 15000
-                }, res => {
-                    if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && redirects < 5) {
-                        res.resume();
-                        return resolve(httpGetText(new URL(res.headers.location, url).toString(), redirects + 1));
-                    }
-                    if (res.statusCode !== 200) {
-                        res.resume();
-                        const err = new Error(`HTTP ${res.statusCode}`);
-                        err.statusCode = res.statusCode;
-                        return reject(err);
-                    }
-                    let data = '';
-                    res.setEncoding('utf8');
-                    res.on('data', chunk => data += chunk);
-                    res.on('end', () => resolve(data));
-                });
-                req.on('timeout', () => req.destroy(new Error('timeout')));
-                req.on('error', reject);
+            return platform.httpRequest(url, {
+                method: 'GET',
+                headers: {
+                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+                    'Accept': 'text/html,application/xhtml+xml',
+                    'Accept-Language': 'en-US,en;q=0.9'
+                }
+            }).then(response => {
+                if (response.status >= 300 && response.status < 400 && response.headers.location && redirects < 5) {
+                    return httpGetText(new URL(response.headers.location, url).toString(), redirects + 1);
+                }
+                if (response.status !== 200) {
+                    const error = new Error(`HTTP ${response.status}`);
+                    error.statusCode = response.status;
+                    throw error;
+                }
+                return response.text;
             });
         }
 
@@ -1079,6 +1224,7 @@
         }
 
         async function ensureDesktopNotificationPermission() {
+            if (platform.isTauri) return true;
             const NotificationApi = window.Notification;
             if (!NotificationApi) {
                 showNeonNotification(t('desktopNotificationsUnsupported'));
@@ -1138,6 +1284,14 @@
                 ? settings.friendsDesktopNotifications
                 : settings.desktopRankNotifications);
             if (!enabledChanges.length) return;
+            if (platform.isTauri) {
+                for (const [index, change] of enabledChanges.entries()) {
+                    platform.notify('Aurum Accounts', desktopRankChangeBody(change, index)).catch(error => {
+                        console.error('No se pudo mostrar una notificación nativa:', error);
+                    });
+                }
+                return;
+            }
             const NotificationApi = window.Notification;
             if (!NotificationApi || NotificationApi.permission !== 'granted') {
                 console.warn('No se enviaron notificaciones de escritorio: el permiso no está concedido.');
@@ -1283,6 +1437,11 @@
                 setTimeout(() => toast.remove(), 400);
             }, 4000);
         }
+
+        window.addEventListener('aurum-platform-error', event => {
+            showNeonNotification(t('dataSaveError'));
+            console.error('No se pudo guardar la información local:', event.detail.error);
+        });
 
         const achievementsModal = document.getElementById('achievements-modal');
         const achievementsAccount = document.getElementById('achievements-account');
@@ -1528,7 +1687,9 @@
             if (earned) showNeonNotification(t('chestBonusEarned').replace('{count}', String(earned)));
         });
         refreshHextechChestButton();
-        setInterval(refreshHextechChestButton, 60 * 1000);
+        setInterval(() => {
+            if (!document.hidden) refreshHextechChestButton();
+        }, 60 * 1000);
 
         function closeAchievements() {
             achievementsModal.style.display = 'none';
@@ -1716,124 +1877,28 @@
             if (event.key === 'Escape' && poroGameModal.style.display === 'flex') closePoroGame();
         });
 
-        // Escapa un texto para SendKeys (+ ^ % ~ ( ) { } [ ] tienen significado especial)
-        // y lo devuelve como cadena literal de PowerShell entre comillas simples.
-        function sendKeysLiteral(str) {
-            const escaped = String(str ?? '').replace(/[+^%~(){}\[\]]/g, c => `{${c}}`);
-            return "'" + escaped.replace(/'/g, "''") + "'";
-        }
+        const nativeClientHandle = Object.freeze({ native: true });
 
-        function getRiotClientPath() {
+        async function launchLeague() {
             try {
-                const installs = JSON.parse(fs.readFileSync('C:\\ProgramData\\Riot Games\\RiotClientInstalls.json', 'utf-8'));
-                const p = installs.rc_default || installs.rc_live;
-                if (p && fs.existsSync(p)) return p;
-            } catch (e) { /* sin archivo de instalaciones: probamos la ruta por defecto */ }
-            const fallback = 'C:\\Riot Games\\Riot Client\\RiotClientServices.exe';
-            return fs.existsSync(fallback) ? fallback : null;
-        }
-
-        const LEAGUE_LAUNCH_ARGS = ['--launch-product=league_of_legends', '--launch-patchline=live'];
-
-        // Devuelve true si se pudo lanzar
-        function launchLeague() {
-            const rcPath = getRiotClientPath();
-            if (!rcPath) return false;
-            const child = spawn(rcPath, LEAGUE_LAUNCH_ARGS, { detached: true, stdio: 'ignore' });
-            child.on('error', () => { /* si no arranca, waitForLeagueClient acabará avisando */ });
-            child.unref();
-            return true;
-        }
-
-        // PIDs de los procesos con ese nombre de imagen (siempre resuelve, aunque tasklist falle)
-        function listProcessPids(imageName) {
-            return new Promise(resolve => {
-                exec(`tasklist /fi "imagename eq ${imageName}" /fo csv /nh`, { windowsHide: true }, (err, stdout) => {
-                    const pids = new Set();
-                    String(stdout || '').split(/\r?\n/).forEach(line => {
-                        const m = /^"[^"]*","(\d+)"/.exec(line.trim());
-                        if (m) pids.add(Number(m[1]));
-                    });
-                    resolve(pids);
-                });
-            });
-        }
-        const LEAGUE_IMAGES = ['LeagueClient.exe', 'LeagueClientUx.exe', 'LeagueClientUX.exe'];
-        function listLeaguePids() {
-            return Promise.all(LEAGUE_IMAGES.map(listProcessPids)).then(sets => new Set(sets.flatMap(set => [...set])));
-        }
-
-        // ---------- API local del Riot Client ----------
-        // El cliente publica su puerto y contraseña en un "lockfile"; con eso se le puede pedir
-        // abrir el juego directamente, sin depender de la ventana ni de pulsar "Jugar".
-        function readRiotLockfile() {
-            const lockPath = path.join(process.env.LOCALAPPDATA || '', 'Riot Games', 'Riot Client', 'Config', 'lockfile');
-            try {
-                return parseClientLockfile(fs.readFileSync(lockPath, 'utf8'));
-            } catch (e) {
-                return null;
+                await platform.launchLeagueClient();
+                return true;
+            } catch (error) {
+                console.error('No se pudo lanzar el cliente de League of Legends:', error);
+                return false;
             }
         }
 
-        function parseClientLockfile(contents) {
-            const [, , rawPort, password] = String(contents).trim().split(':');
-            const port = Number(rawPort);
-            return Number.isInteger(port) && port > 0 && port <= 65535 && password ? { port, password } : null;
+        async function listLeaguePids() {
+            return new Set(await platform.getLeagueClientPids());
         }
 
         function readLeagueClientLockfile() {
-            const installsPath = path.join(process.env.ProgramData || 'C:\\ProgramData', 'Riot Games', 'RiotClientInstalls.json');
-            const installDirs = [];
-            try {
-                const installs = JSON.parse(fs.readFileSync(installsPath, 'utf8'));
-                const installPath = typeof installs.product_install_full_path === 'string' ? installs.product_install_full_path : '';
-                const installRoot = typeof installs.product_install_root === 'string' ? installs.product_install_root : '';
-                const clientPaths = [installs.rc_default, installs.rc_live]
-                    .filter(value => typeof value === 'string' && value);
-                const siblingGameDirs = clientPaths.map(clientPath =>
-                    path.join(path.dirname(path.dirname(clientPath)), 'League of Legends')
-                );
-                const gamePath = typeof installs.league_of_legends === 'string' ? installs.league_of_legends : '';
-                installDirs.push(...[
-                    gamePath,
-                    installPath && path.extname(installPath) ? path.dirname(installPath) : installPath,
-                    installRoot,
-                    installRoot && path.join(installRoot, 'League of Legends'),
-                    ...siblingGameDirs
-                ].filter(Boolean));
-            } catch (e) { /* Se prueban las rutas de instalación habituales como respaldo. */ }
-            for (const base of [process.env.ProgramFiles, process.env['ProgramFiles(x86)'], 'C:\\Riot Games']) {
-                if (base) installDirs.push(path.join(base, 'Riot Games', 'League of Legends'), path.join(base, 'League of Legends'));
-            }
-            for (const dir of [...new Set(installDirs)]) {
-                try {
-                    const lock = parseClientLockfile(fs.readFileSync(path.join(dir, 'lockfile'), 'utf8'));
-                    if (lock) return lock;
-                } catch (e) { /* El cliente aún no creó el lockfile de juego en esta ubicación. */ }
-            }
-            return null;
+            return latestGameClientLock;
         }
 
-        function readLeagueClientProcessLockfile() {
-            return new Promise(resolve => {
-                const command = `Get-CimInstance Win32_Process -Filter "name = 'LeagueClientUx.exe'" | ForEach-Object { $_.CommandLine }`;
-                execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command], {
-                    windowsHide: true,
-                    timeout: 3000,
-                    maxBuffer: 64 * 1024
-                }, (error, stdout) => {
-                    if (error) {
-                        resolve(null);
-                        return;
-                    }
-                    const commandLine = String(stdout || '');
-                    const port = Number(/--app-port(?:=|\s+)(\d+)/i.exec(commandLine)?.[1]);
-                    const password = /--remoting-auth-token(?:=|\s+)["']?([^\s"']+)/i.exec(commandLine)?.[1];
-                    resolve(Number.isInteger(port) && port > 0 && port <= 65535 && password
-                        ? { port, password }
-                        : null);
-                });
-            });
+        async function readLeagueClientProcessLockfile() {
+            return await platform.hasLeagueClient() ? nativeClientHandle : null;
         }
 
         function clientResponseJson(response, endpoint) {
@@ -1963,16 +2028,16 @@
         }
 
         async function pollGameflowPhase() {
-            if (gameflowSyncBusy) return;
+            if (gameflowSyncBusy) return 'busy';
             gameflowSyncBusy = true;
             try {
                 const lock = readLeagueClientLockfile() || latestGameClientLock;
                 if (!lock) {
                     setPoroGameflowPhase('NONE');
-                    return;
+                    return 'offline';
                 }
                 const response = await riotClientRequest('GET', '/lol-gameflow/v1/gameflow-phase', lock, 1000);
-                if (!response.ok) return;
+                if (!response.ok) return 'failed';
                 let phase;
                 try { phase = JSON.parse(response.body); }
                 catch (error) { phase = String(response.body || '').trim().replace(/^"|"$/g, ''); }
@@ -1983,8 +2048,10 @@
                         await syncRankedFocusSession(lock);
                     }
                 }
+                return 'ok';
             } catch (error) {
                 console.warn('No se pudo consultar el estado de cola del cliente LCU:', error.message);
+                return 'failed';
             } finally {
                 gameflowSyncBusy = false;
             }
@@ -2077,10 +2144,10 @@
         }
 
         async function syncWithGameClient() {
-            if (clientSyncBusy) return;
+            if (clientSyncBusy) return 'busy';
             clientSyncBusy = true;
             try {
-                const lock = readLeagueClientLockfile() || await readLeagueClientProcessLockfile();
+                const lock = await readLeagueClientProcessLockfile();
                 if (!lock) {
                     latestGameClientLock = null;
                     setPoroGameflowPhase('NONE');
@@ -2090,167 +2157,63 @@
                     latestClientSnapshot = null;
                     if (hadActiveAccount) loadAccounts();
                     setClientSyncState(detectedPids.size ? 'waiting' : 'offline', detectedPids.size ? 'clientSyncWaiting' : 'clientSyncOffline');
-                    return;
+                    return 'offline';
                 }
                 latestGameClientLock = lock;
 
                 const profile = await readGameClientProfile(lock);
                 if (profile && (profile.puuid || profile.riotId)) {
                     syncClientProfile(profile);
+                    return 'active';
                 } else {
                     const hadActiveAccount = activeClientAccountId !== null;
                     activeClientAccountId = null;
                     latestClientSnapshot = null;
                     if (hadActiveAccount) loadAccounts();
                     setClientSyncState('waiting', 'clientSyncWaiting');
+                    return 'idle';
                 }
             } catch (e) {
                 console.error('Error al sincronizar con el cliente de League of Legends', e);
                 setClientSyncState('error', 'clientSyncError');
+                return 'failed';
             } finally {
                 clientSyncBusy = false;
             }
         }
 
+        let lcuPollTimer = null;
+        let lcuFailures = 0;
+        async function runLcuPolling() {
+            const syncStatus = await syncWithGameClient();
+            const phaseStatus = latestGameClientLock ? await pollGameflowPhase() : 'offline';
+            if (syncStatus === 'failed' || phaseStatus === 'failed') {
+                lcuFailures = Math.min(lcuFailures + 1, 3);
+            } else {
+                lcuFailures = 0;
+            }
+
+            const delay = lcuFailures
+                ? Math.min(30000, 5000 * (2 ** lcuFailures))
+                : phaseStatus === 'ok' ? 5000
+                    : syncStatus === 'idle' ? 10000 : 15000;
+            lcuPollTimer = setTimeout(runLcuPolling, delay);
+        }
+
         // Siempre resuelve: { ok, status, note, body }
-        function riotClientRequest(method, apiPath, lock = readRiotLockfile(), timeout = 5000, requestBody = null) {
-            return new Promise(resolve => {
-                if (!lock) { resolve({ ok: false, status: 0, note: 'sin lockfile' }); return; }
-                let finished = false;
-                const finish = result => { if (!finished) { finished = true; resolve(result); } };
-                const body = requestBody === null ? null : JSON.stringify(requestBody);
-                const req = https.request({
-                    host: '127.0.0.1', port: lock.port, path: apiPath, method,
-                    headers: {
-                        Authorization: 'Basic ' + Buffer.from('riot:' + lock.password).toString('base64'),
-                        ...(body === null ? {} : {
-                            'Content-Type': 'application/json',
-                            'Content-Length': Buffer.byteLength(body)
-                        })
-                    },
-                    rejectUnauthorized: false, // certificado local autofirmado
-                    timeout
-                }, res => {
-                    let body = '';
-                    res.on('data', chunk => { if (body.length < 65536) body += chunk; });
-                    res.on('end', () => finish({ ok: res.statusCode >= 200 && res.statusCode < 300, status: res.statusCode, body }));
-                });
-                req.on('timeout', () => { req.destroy(); finish({ ok: false, status: 0, note: 'timeout' }); });
-                req.on('error', e => finish({ ok: false, status: 0, note: e.code || 'error' }));
-                req.end(body === null ? undefined : body);
-            });
+        function riotClientRequest(method, apiPath, _lock = null, timeout = 5000, requestBody = null) {
+            const request = apiPath === '/product-launcher/v1/products/league_of_legends/patchlines/live'
+                ? platform.riotClientRequest(method, apiPath, requestBody, timeout)
+                : platform.lcuRequest(method, apiPath, requestBody, timeout);
+            return request.catch(error => ({
+                ok: false,
+                status: 0,
+                note: error && error.message ? error.message : 'request-error'
+            }));
         }
 
         function launchLeagueViaApi() {
             return riotClientRequest('POST', '/product-launcher/v1/products/league_of_legends/patchlines/live');
-        }
-
-        // ---------- Scripts de PowerShell que informan de cada paso ("STEP:clave") ----------
-        const PS_PRELUDE = `
-            Add-Type -AssemblyName System.Windows.Forms
-            $wshell = New-Object -ComObject wscript.shell
-            function Step($name) { [Console]::Out.WriteLine("STEP:$name"); [Console]::Out.Flush() }
-        `;
-
-        function psTypingBlock(loginUser, password) {
-            return `
-                Step 'typeCreds'
-                [System.Windows.Forms.SendKeys]::SendWait(${sendKeysLiteral(loginUser)})
-                Start-Sleep -Milliseconds 600
-                [System.Windows.Forms.SendKeys]::SendWait('{TAB}')
-                Start-Sleep -Milliseconds 600
-                [System.Windows.Forms.SendKeys]::SendWait(${sendKeysLiteral(password)})
-                Start-Sleep -Milliseconds 600
-                Step 'confirm'
-                [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
-                Start-Sleep -Seconds 2
-            `;
-        }
-
-        // Códigos de salida: 0 ok, 2 el cliente no arrancó, 3 no apareció la ventana
-        // Margen para arranques en frío: hasta 60 s para el proceso y 90 s para la ventana.
-        function psRiotClientScript(loginUser, password) {
-            return PS_PRELUDE + `
-                Step 'waitClient'
-                $ok = $false
-                for ($i = 0; $i -lt 120; $i++) {
-                    if (Get-Process -Name 'Riot Client', 'RiotClientUx' -ErrorAction SilentlyContinue) { $ok = $true; break }
-                    Start-Sleep -Milliseconds 500
-                }
-                if (-not $ok) { exit 2 }
-                $t0 = Get-Date
-
-                Step 'findLogin'
-                $found = $false
-                for ($i = 0; $i -lt 180; $i++) {
-                    if ($wshell.AppActivate('Riot Client')) { $found = $true; break }
-                    Start-Sleep -Milliseconds 500
-                }
-                if (-not $found) { exit 3 }
-
-                # Que exista la ventana no significa que el formulario ya esté pintado (sobre todo si
-                # el launcher estaba cerrado). Se espera un margen proporcional a lo que tardó en abrirse
-                # y, además, a que el cliente deje de estar ocupado cargando.
-                Step 'waitReady'
-                $elapsed = ((Get-Date) - $t0).TotalSeconds
-                $minSettle = [math]::Min(15, [math]::Max(4, $elapsed * 0.5))
-                function Get-RiotCpu {
-                    $sum = 0.0
-                    Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.ProcessName -like 'Riot*Client*' } | ForEach-Object {
-                        try { $sum += $_.TotalProcessorTime.TotalSeconds } catch { }
-                    }
-                    return $sum
-                }
-                $prev = Get-RiotCpu
-                $calm = 0
-                $waited = 0.0
-                while ($waited -lt 45) {
-                    Start-Sleep -Milliseconds 500
-                    $waited += 0.5
-                    $cur = Get-RiotCpu
-                    $delta = $cur - $prev
-                    $prev = $cur
-                    if ($delta -ge 0.15) { $calm = 0 } elseif ($delta -ge 0) { $calm++ }
-                    if ($waited -ge $minSettle -and $calm -ge 4) { break }
-                }
-
-                Step 'bringFront'
-                $null = $wshell.AppActivate('Riot Client')
-                Start-Sleep -Milliseconds 800
-            ` + psTypingBlock(loginUser, password) + `
-                exit 0
-            `;
-        }
-
-        function psPreviousWindowScript(loginUser, password) {
-            return PS_PRELUDE + `
-                Step 'switchWindow'
-                [System.Windows.Forms.SendKeys]::SendWait('%{TAB}')
-                Start-Sleep -Milliseconds 800
-            ` + psTypingBlock(loginUser, password) + `
-                exit 0
-            `;
-        }
-
-        // Ejecuta PowerShell leyendo su salida línea a línea
-        function runPowerShellStream(script, onLine, onExit) {
-            const encoded = Buffer.from(script, 'utf16le').toString('base64');
-            const child = spawn('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-EncodedCommand', encoded], { windowsHide: true });
-            let buffer = '';
-            child.stdout.on('data', chunk => {
-                buffer += chunk.toString();
-                let nl;
-                while ((nl = buffer.indexOf('\n')) >= 0) {
-                    const line = buffer.slice(0, nl).trim();
-                    buffer = buffer.slice(nl + 1);
-                    if (line) onLine(line);
-                }
-            });
-            let finished = false;
-            const done = code => { if (!finished) { finished = true; onExit(code); } };
-            child.on('close', done);
-            child.on('error', () => done(-1));
-            return child;
         }
 
         // ---------- Pantalla de inicio de sesión ----------
@@ -2272,6 +2235,7 @@
         const loginBtnCancel = document.getElementById('login-btn-cancel');
         const loginBtnClose = document.getElementById('login-btn-close');
         let loginSession = null;
+        let loginCredentialLookup = false;
 
         function buildLoginSteps() {
             const steps = settings.loginMode === 'previousWindow'
@@ -2356,9 +2320,19 @@
             session.timers.push(id);
         }
 
-        function startLogin(account, opts = {}) {
-            if (loginSession && loginSession.state === 'running') return;
-            const password = getAccountPassword(account);
+        async function startLogin(account, opts = {}) {
+            if ((loginSession && loginSession.state === 'running') || loginCredentialLookup) return;
+            loginCredentialLookup = true;
+            let password;
+            try {
+                password = await getAccountPassword(account);
+            } catch (error) {
+                console.error('No se pudo leer la contraseña del almacén seguro:', error);
+                showNeonNotification(t('secureStorageUnavailable'));
+                loginCredentialLookup = false;
+                return;
+            }
+            loginCredentialLookup = false;
             if (!password) {
                 showNeonNotification(t('errNoPassword'));
                 if (opts.fromTray) trayNotify(t('errNoPassword'));
@@ -2376,7 +2350,11 @@
 
             // Procesos del juego que ya estaban abiertos: así solo damos por bueno uno nuevo
             session.leagueBaseline = new Set();
-            if (settings.launchGame) listLeaguePids().then(pids => { session.leagueBaseline = pids; });
+            if (settings.launchGame) {
+                listLeaguePids().then(pids => { session.leagueBaseline = pids; }).catch(error => {
+                    console.error('No se pudieron consultar los procesos de League Client:', error);
+                });
+            }
 
             const tierBase = account.soloq && account.soloq.tier ? account.soloq.tier.toUpperCase().split(' ')[0] : 'UNRANKED';
             const loginEmblemImg = document.getElementById('login-emblem-img');
@@ -2404,25 +2382,28 @@
             };
 
             if (settings.loginMode === 'previousWindow') {
-                session.child = runPowerShellStream(psPreviousWindowScript(account.loginUser, password), onLine, onExit);
+                session.child = platform.runPowerShellStream('previousWindow', account.loginUser, password, onLine, onExit);
                 return;
             }
 
             // Modo Riot Client: cerrar el cliente si estaba abierto y volver a lanzarlo
             advanceLoginTo('openClient');
-            exec('taskkill /f /im RiotClientServices.exe /im "Riot Client.exe" /im RiotClientUx.exe', { windowsHide: true }, () => {
-                loginLater(session, 1500, () => {
+            platform.killRiotClient().catch(error => {
+                console.warn('No se pudo cerrar una sesión anterior de Riot Client:', error);
+            }).finally(() => {
+                loginLater(session, 1500, async () => {
                     // Con "abrir el juego" activo, el cliente se arranca ya con el juego pedido:
                     // en cuanto inicia sesión lo lanza él mismo, sin depender de ningún temporizador.
-                    const rcPath = settings.launchGame ? getRiotClientPath() : null;
-                    if (rcPath) {
-                        const child = spawn(rcPath, LEAGUE_LAUNCH_ARGS, { detached: true, stdio: 'ignore' });
-                        child.on('error', () => exec('cmd /c start riotclient://', { windowsHide: true }));
-                        child.unref();
-                    } else {
-                        exec('cmd /c start riotclient://', { windowsHide: true });
+                    try {
+                        if (settings.launchGame) await platform.launchLeagueClient();
+                        else await platform.openRiotClientProtocol();
+                    } catch (error) {
+                        console.error('No se pudo iniciar Riot Client:', error);
+                        failLogin('riotClientNotFound');
+                        return;
                     }
-                    session.child = runPowerShellStream(psRiotClientScript(account.loginUser, password), onLine, onExit);
+                    if (loginSession !== session || session.state !== 'running') return;
+                    session.child = platform.runPowerShellStream('riotClient', account.loginUser, password, onLine, onExit);
                 });
             });
         }
@@ -2449,8 +2430,10 @@
             session.debug = [];
             // El juego ya estaba abierto antes de empezar: no hay forma de distinguir uno nuevo
             if (session.leagueBaseline.size > 0) {
-                launchLeague();
-                loginLater(session, 1500, () => finishLogin(true));
+                void launchLeague().then(launched => {
+                    if (!launched) { failLogin('riotClientNotFound'); return; }
+                    loginLater(session, 1500, () => finishLogin(true));
+                });
                 return;
             }
             const startedAt = Date.now();
@@ -2468,7 +2451,7 @@
                             session.debug.push('API ' + (r.status || r.note));
                             console.info('[login] lanzar juego por API:', r.status, r.note || '', r.body || '');
                         } else {
-                            if (!launchLeague()) { failLogin('riotClientNotFound'); return; }
+                            if (!await launchLeague()) { failLogin('riotClientNotFound'); return; }
                             session.debug.push('args');
                         }
                         if (!alive()) return;
@@ -2478,6 +2461,9 @@
                         failLogin('errGameNotStarted');
                         return;
                     }
+                    loginLater(session, 2000, poll);
+                }).catch(error => {
+                    console.error('No se pudo comprobar si League Client inició:', error);
                     loginLater(session, 2000, poll);
                 });
             };
@@ -2509,8 +2495,16 @@
             if (e.key === 'Escape' && loginSession && loginSession.state !== 'running') closeLoginOverlay();
         });
 
-        function deleteAccount(id) {
-            writeAccounts(readAccounts().filter(acc => acc.id !== id));
+        async function deleteAccount(id) {
+            try {
+                if (!await writeAccounts(readAccounts().filter(acc => acc.id !== id))) {
+                    showAccountSaveError(new Error('The account document was not saved.'));
+                    return;
+                }
+            } catch (error) {
+                showAccountSaveError(error);
+                return;
+            }
             loadAccounts();
         }
 
@@ -2595,23 +2589,38 @@
         let clipboardClearTimer = null;
 
         // Copia el Riot ID (el que se busca en OP.GG) o la contraseña
-        function copyFromAccount(account, what, btn) {
+        async function copyFromAccount(account, what, btn) {
             let text = '';
-            if (what === 'riot') text = account.riotId || '';
-            else text = getAccountPassword(account);
+            try {
+                text = what === 'riot' ? account.riotId || '' : await getAccountPassword(account);
+            } catch (error) {
+                console.error('No se pudo leer la información segura de la cuenta:', error);
+                showNeonNotification(t('secureStorageUnavailable'));
+                return;
+            }
             if (!text) {
                 showNeonNotification(t(what === 'riot' ? 'copyNoRiotId' : 'errNoPassword'));
                 return;
             }
-            clipboard.writeText(text);
+            try {
+                await platform.writeClipboard(text);
+            } catch (error) {
+                console.error('No se pudo copiar al portapapeles:', error);
+                showNeonNotification(t('diagnosticsError'));
+                return;
+            }
             btn.classList.add('copied');
             setTimeout(() => btn.classList.remove('copied'), 1400);
 
             if (what === 'password') {
                 // Por seguridad, la contraseña se borra del portapapeles a los 30 s (si sigue ahí)
                 clearTimeout(clipboardClearTimer);
-                clipboardClearTimer = setTimeout(() => {
-                    if (clipboard.readText() === text) clipboard.clear();
+                clipboardClearTimer = setTimeout(async () => {
+                    try {
+                        if (await platform.readClipboard() === text) await platform.clearClipboard();
+                    } catch (error) {
+                        console.error('No se pudo limpiar el portapapeles:', error);
+                    }
                 }, CLIPBOARD_CLEAR_MS);
                 showNeonNotification(t('copiedPassword'));
             } else {
@@ -2888,7 +2897,7 @@
                 const friend = (settings.friendRivals || []).find(entry => entry.id === menuFriendId);
                 closeCardMenu();
                 if (!friend) return;
-                if (action === 'opgg' && hasRiotId(friend)) shell.openExternal(opggUrl(friend));
+                if (action === 'opgg' && hasRiotId(friend)) void platform.openExternal(opggUrl(friend));
                 else if (action === 'edit') {
                     const card = mainContent.querySelector(`[data-friend-id="${CSS.escape(friend.id)}"]`);
                     const form = card && card.querySelector('.friend-edit-form');
@@ -2903,7 +2912,7 @@
             const acc = readAccounts().find(a => a.id === menuAccountId);
             closeCardMenu();
             if (!acc) return;
-            if (action === 'opgg' && hasRiotId(acc)) shell.openExternal(opggUrl(acc));
+            if (action === 'opgg' && hasRiotId(acc)) void platform.openExternal(opggUrl(acc));
             else if (action === 'edit') openDrawer('edit', acc);
             else if (action === 'delete') askDelete(acc);
         }
@@ -2931,12 +2940,11 @@
         window.addEventListener('resize', closeCardMenu);
         mainContent.addEventListener('scroll', closeCardMenu);
 
-        confirmYes.addEventListener('click', () => {
-            if (accountToDelete) {
-                deleteAccount(accountToDelete);
-                accountToDelete = null;
-            }
+        confirmYes.addEventListener('click', async () => {
+            const id = accountToDelete;
+            accountToDelete = null;
             confirmModal.style.display = 'none';
+            if (id) await deleteAccount(id);
         });
 
         confirmNo.addEventListener('click', () => {
@@ -3351,29 +3359,15 @@
         const mcpState = { sessionId: null, tools: null, initPromise: null, nextId: 1 };
 
         function httpPostJson(url, bodyObj, extraHeaders = {}) {
-            return new Promise((resolve, reject) => {
-                const body = JSON.stringify(bodyObj);
-                const u = new URL(url);
-                const req = https.request({
-                    hostname: u.hostname, path: u.pathname + u.search, method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json',
-                        'Accept': 'application/json, text/event-stream',
-                        'Content-Length': Buffer.byteLength(body),
-                        'User-Agent': 'AurumAccounts',
-                        ...extraHeaders
-                    },
-                    timeout: 20000
-                }, res => {
-                    let data = '';
-                    res.setEncoding('utf8');
-                    res.on('data', chunk => data += chunk);
-                    res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, text: data }));
-                });
-                req.on('timeout', () => req.destroy(new Error('timeout')));
-                req.on('error', reject);
-                req.write(body);
-                req.end();
+            return platform.httpRequest(url, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'Accept': 'application/json, text/event-stream',
+                    'User-Agent': 'AurumAccounts',
+                    ...extraHeaders
+                },
+                body: JSON.stringify(bodyObj)
             });
         }
 
@@ -3415,7 +3409,7 @@
                     await mcpRequest('initialize', {
                         protocolVersion: '2025-03-26',
                         capabilities: {},
-                        clientInfo: { name: 'aurum-accounts', version: remoteApp.getVersion() }
+                        clientInfo: { name: 'aurum-accounts', version: platform.version }
                     });
                     await mcpRequest('notifications/initialized', null, true);
                     const list = await mcpRequest('tools/list', {});
@@ -3672,9 +3666,11 @@
             }
             // Para poder ver qué devuelve el servidor y ajustar la lectura
             try {
-                fs.writeFileSync(path.join(path.dirname(dataPath), 'opgg-mcp-debug.json'),
+                await platform.writeDebugFile('opgg-mcp-debug.json',
                     JSON.stringify({ tool, argsTried: variants, response: lastRaw }, null, 2));
-            } catch (e) { /* sin permiso */ }
+            } catch (error) {
+                console.error('No se pudo guardar el diagnóstico MCP de OP.GG:', error);
+            }
             console.warn(`OP.GG MCP: no se pudieron leer las partidas de ${acc.riotId} (detalles en opgg-mcp-debug.json)`);
             return null;
         }
@@ -3697,7 +3693,11 @@
                     const data = parseOpggProfile(html, acc);
                     if (!data) {
                         // Se guarda la página para poder ver qué cambió en OP.GG
-                        try { fs.writeFileSync(path.join(path.dirname(dataPath), 'opgg-debug.html'), html); } catch (e) { /* sin permiso */ }
+                        try {
+                            await platform.writeDebugFile('opgg-debug.html', html);
+                        } catch (error) {
+                            console.error('No se pudo guardar la respuesta HTML de OP.GG:', error);
+                        }
                         console.warn(`OP.GG: no se pudieron leer los datos de ${acc.riotId} (página guardada en opgg-debug.html)`);
                         if (isFriend) results.set(resultKey, { riotId: acc.riotId, region: acc.region, opggStatus: 'noData' });
                     } else if (data.notFound) {
@@ -3893,7 +3893,19 @@
             if (input) { input.classList.add('invalid'); input.focus(); }
         }
 
-        function submitSingle() {
+        function showSecureStorageError(input, error) {
+            console.error('No se pudo guardar la contraseña en el almacén seguro del sistema:', error);
+            showFieldError(input, 'secureStorageUnavailable');
+        }
+
+        function showAccountSaveError(error) {
+            console.error('No se pudo guardar la cuenta:', error);
+            singleError.textContent = error && error.code === 'SAFE_STORAGE_UNAVAILABLE'
+                ? t('secureStorageUnavailable')
+                : t('dataSaveError');
+        }
+
+        async function submitSingle() {
             clearDrawerErrors();
             const loginUser = accLoginUser.value.trim();
             const riotId = accRiotId.value.trim();
@@ -3918,8 +3930,11 @@
                 const riotIdChanged = acc.riotId !== riotId;
                 const riotChanged = riotIdChanged || acc.region !== region;
                 Object.assign(acc, { loginUser, riotId, region, description, tags, group });
-                if (password) setAccountPassword(acc, password);
-                if (loginUser && (password || getAccountPassword(acc))) delete acc.clientImportedNeedsCredentials;
+                if (password) {
+                    try { await setAccountPassword(acc, password); }
+                    catch (error) { showSecureStorageError(accPassword, error); return; }
+                }
+                if (loginUser && (password || acc.passwordEnc || acc.credentialStorage)) delete acc.clientImportedNeedsCredentials;
                 if (riotChanged) {
                     // El rango guardado era de otro Riot ID/región
                     Object.assign(acc, { level: null, soloq: EMPTY_QUEUE(), flex: EMPTY_QUEUE(), lastSeason: null });
@@ -3941,12 +3956,26 @@
                     order: nextAccountOrder(accounts),
                     level: null, soloq: EMPTY_QUEUE(), flex: EMPTY_QUEUE(), lastSeason: null
                 };
-                setAccountPassword(acc, password);
+                try { await setAccountPassword(acc, password); }
+                catch (error) { showSecureStorageError(accPassword, error); return; }
                 accounts.push(acc);
                 needsRefresh = !!riotId;
             }
 
-            writeAccounts(accounts);
+            try {
+                if (!await writeAccounts(accounts)) {
+                    showAccountSaveError(new Error('The account document was not saved.'));
+                    return;
+                }
+            }
+            catch (error) {
+                if (error.code === 'SAFE_STORAGE_UNAVAILABLE') {
+                    showSecureStorageError(accPassword, error);
+                    return;
+                }
+                showAccountSaveError(error);
+                return;
+            }
             loadAccounts();
             closeDrawer();
             showNeonNotification(t(isEdit ? 'accountSaved' : 'accountAdded'));
@@ -3968,37 +3997,59 @@
             return { loginUser, password, region, riotId };
         }
 
-        function submitBulk() {
+        async function submitBulk() {
             clearDrawerErrors();
             const lines = bulkText.value.split(/\r?\n/);
             const accounts = readAccounts();
             let added = 0, skipped = 0, anyLine = false;
             const invalid = [];
+            let storageUnavailable = false;
 
-            lines.forEach((raw, idx) => {
+            for (const [idx, raw] of lines.entries()) {
                 const line = raw.trim();
-                if (!line) return;
+                if (!line) continue;
                 anyLine = true;
                 const parsed = parseBulkLine(line, bulkRegion.value);
-                if (!parsed) { invalid.push(idx + 1); return; }
-                if (isDuplicateUser(accounts, parsed.loginUser)) { skipped++; return; }
+                if (!parsed) { invalid.push(idx + 1); continue; }
+                if (isDuplicateUser(accounts, parsed.loginUser)) { skipped++; continue; }
                 const acc = {
                     id: newAccountId(), loginUser: parsed.loginUser, riotId: parsed.riotId, region: parsed.region,
                     description: '', tags: [], group: '', order: nextAccountOrder(accounts),
                     level: null, soloq: EMPTY_QUEUE(), flex: EMPTY_QUEUE(), lastSeason: null
                 };
-                setAccountPassword(acc, parsed.password);
+                try { await setAccountPassword(acc, parsed.password); }
+                catch (error) {
+                    storageUnavailable = true;
+                    console.error('No se pudo cifrar la contraseña importada en bloque:', error);
+                    break;
+                }
                 accounts.push(acc);
                 added++;
-            });
+            }
 
+            if (storageUnavailable) {
+                bulkError.textContent = t('secureStorageUnavailable');
+                return;
+            }
             if (!anyLine) { bulkError.textContent = t('errBulkEmpty'); bulkText.focus(); return; }
             if (added === 0 && invalid.length) {
                 bulkError.textContent = `${t('bulkInvalidLines')}: ${invalid.join(', ')}`;
                 return;
             }
 
-            if (added) writeAccounts(accounts);
+            if (added) {
+                try {
+                    if (!await writeAccounts(accounts)) return;
+                }
+                catch (error) {
+                    if (error.code === 'SAFE_STORAGE_UNAVAILABLE') {
+                        bulkError.textContent = t('secureStorageUnavailable');
+                        console.error('Se canceló la carga masiva para no guardar contraseñas sin cifrar:', error);
+                        return;
+                    }
+                    throw error;
+                }
+            }
             loadAccounts();
             closeDrawer();
             let msg = `${t('bulkAdded')}: ${added}`;
@@ -4016,9 +4067,20 @@
             if (settings.streamerMode && settings.streamerPass) return;   // el modo streamer no deja enseñar contraseñas
             accPassword.type = accPassword.type === 'password' ? 'text' : 'password';
         });
-        document.getElementById('drawer-submit').addEventListener('click', submitSingle);
-        document.getElementById('bulk-submit').addEventListener('click', submitBulk);
-        tabSingle.addEventListener('keydown', (e) => { if (e.key === 'Enter') submitSingle(); });
+        document.getElementById('drawer-submit').addEventListener('click', () => {
+            submitSingle().catch(error => {
+                showAccountSaveError(error);
+            });
+        });
+        document.getElementById('bulk-submit').addEventListener('click', () => {
+            submitBulk().catch(error => {
+                console.error('No se pudo guardar la carga masiva:', error);
+                showNeonNotification(t('dataSaveError'));
+            });
+        });
+        tabSingle.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') submitSingle().catch(showAccountSaveError);
+        });
         document.getElementById('drawer-close').addEventListener('click', closeDrawer);
         drawerOverlay.addEventListener('click', closeDrawer);
         document.addEventListener('keydown', (e) => {
@@ -4488,7 +4550,7 @@
             const lock = readLeagueClientLockfile() || latestGameClientLock;
             if (!lock) {
                 try {
-                    clipboard.writeText(entry.riotId);
+                    await platform.writeClipboard(entry.riotId);
                     setDuoBoardStatus('duoInviteCopied', 'success');
                 } catch (error) {
                     console.error('No se pudo copiar el Riot ID:', error);
@@ -4684,7 +4746,7 @@
         function openSettings() {
             dataPathLabel.textContent = dataPath;
             accountsCountLabel.textContent = readAccounts().length;
-            document.getElementById('app-version-label').textContent = remoteApp.getVersion();
+            document.getElementById('app-version-label').textContent = platform.version;
             fillSettingsForm();   // Cancelar descarta cambios: el formulario siempre parte de lo guardado
             setSettingsCategory(activeSettingsCategory);
             settingsModal.style.display = 'flex';
@@ -4695,19 +4757,14 @@
         }
 
         // Registra/actualiza el inicio automático con Windows
-        function applySystemSettings() {
+        async function applySystemSettings() {
             try {
-                const args = ['--startup'];
-                if (settings.startMinimized) args.push('--minimized');
-                // En desarrollo (npm start) el ejecutable es electron.exe y necesita la ruta de la app
-                if (!remoteApp.isPackaged) args.unshift(remoteApp.getAppPath());
-                remoteApp.setLoginItemSettings({
-                    openAtLogin: settings.launchAtStartup,
-                    path: remoteApp.getPath('exe'),
-                    args
-                });
-            } catch (e) {
-                console.error('No se pudo configurar el inicio con Windows', e);
+                if (await saveSettings() === false) {
+                    throw new Error('Could not persist startup settings.');
+                }
+                await platform.setStartupSettings(settings.launchAtStartup, settings.startMinimized);
+            } catch (error) {
+                console.error('No se pudo configurar el inicio con Windows', error);
             }
         }
 
@@ -4821,7 +4878,7 @@
             pushTrayConfig({ warn: true });
 
             if (prev.launchAtStartup !== settings.launchAtStartup || prev.startMinimized !== settings.startMinimized) {
-                applySystemSettings();
+                void applySystemSettings();
             }
             if (prev.refreshMinutes !== settings.refreshMinutes || prev.autoRefresh !== settings.autoRefresh) {
                 secondsRemaining = getRefreshSeconds();
@@ -4843,28 +4900,51 @@
         settingsTabs.forEach(tab => {
             tab.addEventListener('click', () => setSettingsCategory(tab.dataset.settingsTab));
             tab.addEventListener('keydown', event => {
-                const currentIndex = settingsTabs.indexOf(tab);
+                const visibleTabs = settingsTabs.filter(item => !item.hidden);
+                const currentIndex = visibleTabs.indexOf(tab);
+                if (currentIndex < 0 || visibleTabs.length === 0) return;
                 let nextIndex = currentIndex;
-                if (event.key === 'ArrowDown' || event.key === 'ArrowRight') nextIndex = (currentIndex + 1) % settingsTabs.length;
-                else if (event.key === 'ArrowUp' || event.key === 'ArrowLeft') nextIndex = (currentIndex - 1 + settingsTabs.length) % settingsTabs.length;
+                if (event.key === 'ArrowDown' || event.key === 'ArrowRight') nextIndex = (currentIndex + 1) % visibleTabs.length;
+                else if (event.key === 'ArrowUp' || event.key === 'ArrowLeft') nextIndex = (currentIndex - 1 + visibleTabs.length) % visibleTabs.length;
                 else if (event.key === 'Home') nextIndex = 0;
-                else if (event.key === 'End') nextIndex = settingsTabs.length - 1;
+                else if (event.key === 'End') nextIndex = visibleTabs.length - 1;
                 else return;
                 event.preventDefault();
-                setSettingsCategory(settingsTabs[nextIndex].dataset.settingsTab, true);
+                setSettingsCategory(visibleTabs[nextIndex].dataset.settingsTab, true);
             });
+        });
+        const settingsSearch = document.getElementById('settings-nav-search');
+        settingsSearch.addEventListener('input', () => {
+            const query = settingsSearch.value.trim().toLocaleLowerCase();
+            const visibleByGroup = { app: false, privacy: false };
+            settingsTabs.forEach(tab => {
+                const visible = tab.textContent.trim().toLocaleLowerCase().includes(query);
+                tab.hidden = !visible;
+                const group = ['privacy', 'system'].includes(tab.dataset.settingsTab) ? 'privacy' : 'app';
+                visibleByGroup[group] = visibleByGroup[group] || visible;
+            });
+            document.querySelectorAll('[data-settings-heading]').forEach(heading => {
+                heading.hidden = !visibleByGroup[heading.dataset.settingsHeading];
+            });
+            const divider = document.querySelector('.settings-nav-divider');
+            divider.hidden = !visibleByGroup.app || !visibleByGroup.privacy;
         });
         setSettingsCategory(activeSettingsCategory);
         settingsModal.addEventListener('mousedown', (e) => { if (e.target === settingsModal) closeSettings(); });
         document.addEventListener('keydown', (e) => {
             if (e.key === 'Escape' && settingsModal.style.display === 'flex') closeSettings();
         });
-        btnOpenFolder.addEventListener('click', () => shell.showItemInFolder(dataPath));
+        btnOpenFolder.addEventListener('click', () => {
+            platform.showItemInFolder(dataPath).catch(error => {
+                console.error('No se pudo abrir la carpeta de datos:', error);
+                showNeonNotification(t('supportDiscordError'));
+            });
+        });
         document.getElementById('btn-support-discord').addEventListener('click', async (event) => {
             const button = event.currentTarget;
             button.disabled = true;
             try {
-                await ipcRenderer.invoke('support:open-discord');
+                await platform.invoke('support:open-discord');
             } catch (error) {
                 console.error('No se pudo abrir el Discord de soporte:', error);
                 showNeonNotification(t('supportDiscordError'));
@@ -4875,7 +4955,7 @@
         btnCopyDiagnostics.addEventListener('click', async () => {
             btnCopyDiagnostics.disabled = true;
             try {
-                const info = await ipcRenderer.invoke('diagnostics:collect');
+                const info = await platform.invoke('diagnostics:collect');
                 const clientStateKey = {
                     active: 'clientSyncActive',
                     unknown: 'clientSyncUnknown',
@@ -4892,10 +4972,7 @@
                     `- Operating system: ${clean(info.platform)} ${clean(info.osVersion)}`,
                     `- OS architecture: ${clean(info.osArchitecture)}`,
                     `- Process architecture: ${clean(info.processArchitecture)}`,
-                    `- Electron: ${clean(info.electronVersion)}`,
-                    `- Chromium: ${clean(info.chromiumVersion)}`,
-                    `- Node.js: ${clean(info.nodeVersion)}`,
-                    `- Main-process IPC: ${t('diagnosticsAvailable')}`,
+                    `- Runtime: ${clean(info.runtime)}`,
                     `- Windows secure storage: ${t(info.secureStorageAvailable ? 'diagnosticsAvailable' : 'diagnosticsUnavailable')}`,
                     `- System tray: ${t(info.trayAvailable ? 'diagnosticsAvailable' : 'diagnosticsUnavailable')}`,
                     `- Native notifications: ${t(info.notificationsAvailable ? 'diagnosticsAvailable' : 'diagnosticsUnavailable')}`,
@@ -4903,7 +4980,7 @@
                     '',
                     `> ${t('diagnosticsPrivacy')}`
                 ].join('\n');
-                clipboard.writeText(report);
+                await platform.writeClipboard(report);
                 showNeonNotification(t('diagnosticsCopied'));
             } catch (e) {
                 console.error('No se pudo recopilar o copiar el diagnóstico', e);
@@ -4912,8 +4989,79 @@
                 btnCopyDiagnostics.disabled = false;
             }
         });
-        document.getElementById('btn-data-folder').addEventListener('click', () => shell.showItemInFolder(dataPath));
-        document.getElementById('sb-version').textContent = 'v' + remoteApp.getVersion();
+        document.getElementById('btn-data-folder').addEventListener('click', () => {
+            platform.openDataFolder().catch(error => {
+                console.error('No se pudo abrir la carpeta de datos:', error);
+                showNeonNotification(t('supportDiscordError'));
+            });
+        });
+        document.getElementById('sb-version').textContent = 'v' + platform.version;
+        const buildVersion = document.getElementById('settings-build-version');
+        const buildCommit = document.getElementById('settings-build-commit');
+        const buildRuntime = document.getElementById('settings-build-runtime');
+        Promise.resolve(platform.buildInfo).then(info => {
+            buildVersion.textContent = `${info.channel} · ${info.version} ${info.architecture}`;
+            buildCommit.textContent = info.commit ? `Build ${info.commit.slice(0, 7)}` : 'Build local';
+            buildRuntime.textContent = info.runtime;
+        }).catch(error => {
+            console.error('No se pudo cargar la información de build:', error);
+        });
+        document.querySelectorAll('[data-external-link]').forEach(link => {
+            link.addEventListener('click', event => {
+                event.preventDefault();
+                platform.openExternal(link.href).catch(error => {
+                    console.error('No se pudo abrir el enlace legal:', error);
+                });
+            });
+        });
+
+        const onlineCountLabel = document.getElementById('online-user-count');
+        const releaseDownloadsLabel = document.getElementById('release-download-count');
+        let stopOnlinePresence = null;
+        const publicStatsCleanup = () => {
+            if (stopOnlinePresence) {
+                stopOnlinePresence().catch(error => {
+                    console.error('No se pudo limpiar la suscripción de usuarios online:', error);
+                });
+                stopOnlinePresence = null;
+            }
+        };
+        try {
+            const createClient = window.supabase && window.supabase.createClient;
+            if (!createClient) throw new Error('Supabase browser bundle is unavailable.');
+            const statsClient = createClient(
+                window.aurumSupabaseConfig.url,
+                window.aurumSupabaseConfig.publicKey,
+                {
+                    auth: {
+                        autoRefreshToken: false,
+                        persistSession: false,
+                        detectSessionInUrl: false,
+                        storageKey: 'aurum-public-stats'
+                    },
+                    realtime: { params: { eventsPerSecond: 2 } }
+                }
+            );
+            stopOnlinePresence = window.AurumPublicStats.watchOnlineUsers(statsClient, count => {
+                onlineCountLabel.textContent = Number.isSafeInteger(count) ? count.toLocaleString() : '—';
+            }, status => {
+                if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+                    console.warn('El canal de usuarios online no está conectado:', status);
+                }
+            });
+        } catch (error) {
+            console.error('No se pudo inicializar el contador de usuarios online:', error);
+        }
+        const updateReleaseDownloadCount = async () => {
+            const count = await window.AurumPublicStats.getReleaseDownloads({ repo: 'Dulciiss/aurum-accounts' });
+            releaseDownloadsLabel.textContent = Number.isSafeInteger(count) ? count.toLocaleString() : '—';
+        };
+        updateReleaseDownloadCount();
+        const publicStatsRefreshTimer = setInterval(updateReleaseDownloadCount, 15 * 60 * 1000);
+        window.addEventListener('beforeunload', () => {
+            clearInterval(publicStatsRefreshTimer);
+            publicStatsCleanup();
+        }, { once: true });
 
         // ---------- Modo streamer ----------
         // Difumina lo que permite identificar o acceder a una cuenta (Riot IDs, usuarios de inicio de sesión,
@@ -4977,7 +5125,7 @@
             clearTimeout(traySyncTimer);
             traySyncTimer = setTimeout(() => {
                 const sorted = trayAccountsCache.slice().sort(accountComparator(sortSelect.value));
-                ipcRenderer.send('tray:accounts', {
+                platform.send('tray:accounts', {
                     accounts: sorted.map((a, i) => ({ id: a.id, label: trayLabel(a, i) })),
                     streamer: !!settings.streamerMode,
                     strings: {
@@ -4990,18 +5138,21 @@
 
         // Configuración de la bandeja para el proceso principal; avisa si el atajo no se pudo registrar
         function pushTrayConfig({ warn = false } = {}) {
-            return ipcRenderer.invoke('tray:config', {
+            return platform.invoke('tray:config', {
                 trayIcon: settings.trayIcon, closeToTray: settings.closeToTray,
                 trayShortcutOn: settings.trayShortcutOn, trayShortcut: settings.trayShortcut
             }).then(res => {
                 shortcutFailed = !!(res && res.shortcutOk === false);
                 if (shortcutFailed && warn) showNeonNotification(t('shortcutFailed'));
                 return res;
-            }).catch(() => null);
+            }).catch(error => {
+                console.error('No se pudo actualizar la configuración de la bandeja:', error);
+                return null;
+            });
         }
 
         function trayNotify(body) {
-            ipcRenderer.send('tray:notify', { title: 'Aurum Accounts', body });
+            platform.send('tray:notify', { title: 'Aurum Accounts', body });
         }
 
         // Cuenta elegida en el menú de la bandeja
@@ -5014,16 +5165,16 @@
             if (settings.loginMode === 'previousWindow') {
                 // Ese modo hace Alt+Tab antes de escribir: desde la bandeja saltaría a otra ventana y la contraseña
                 // podría acabar donde no toca. Se abre la app para hacerlo desde ahí.
-                ipcRenderer.send('tray:show');
+                platform.send('tray:show');
                 showNeonNotification(t('trayNeedsWindow'));
                 return;
             }
             startLogin(account, { fromTray: background });
         }
 
-        ipcRenderer.on('tray:login', (event, id) => trayLogin(id));
-        ipcRenderer.on('tray:toggle-streamer', () => toggleStreamerMode());
-        ipcRenderer.on('tray:hidden', () => {
+        platform.on('tray:login', (event, id) => trayLogin(id));
+        platform.on('tray:toggle-streamer', () => toggleStreamerMode());
+        platform.on('tray:hidden', () => {
             if (settings.trayHintShown) return;
             settings.trayHintShown = true;   // el aviso de "sigo en la bandeja" sale solo la primera vez
             saveSettings();
@@ -5033,7 +5184,7 @@
         // --- Grabador de la combinación de teclas (Ajustes) ---
         const SHORTCUT_KEYS = { Space: 'Space', ArrowUp: 'Up', ArrowDown: 'Down', ArrowLeft: 'Left', ArrowRight: 'Right', Home: 'Home', End: 'End', PageUp: 'PageUp', PageDown: 'PageDown', Insert: 'Insert' };
 
-        // Devuelve la combinación en formato de Electron ("Control+Alt+K"), 'invalid' si no sirve como atajo
+        // Devuelve la combinación en el formato aceptado por el atajo global, 'invalid' si no sirve
         // global, o null si la tecla no está admitida. Un atajo global "pisa" esa combinación en todo Windows,
         // por eso se exige al menos Ctrl/Alt/Win (y dos modificadores si es una letra o un número).
         function acceleratorFromEvent(e) {
@@ -5103,22 +5254,34 @@
         });
 
         btnExport.addEventListener('click', async () => {
-            const res = await dialog.showSaveDialog({ defaultPath: 'accounts-backup.json', filters: [{ name: 'JSON', extensions: ['json'] }] });
-            if (!res.canceled && res.filePath && fs.existsSync(dataPath)) fs.copyFileSync(dataPath, res.filePath);
+            try {
+                await platform.exportAccounts();
+            } catch (error) {
+                console.error('No se pudieron exportar las cuentas:', error);
+                showNeonNotification(t('importError'));
+            }
         });
 
         btnImport.addEventListener('click', async () => {
-            const res = await dialog.showOpenDialog({ filters: [{ name: 'JSON', extensions: ['json'] }], properties: ['openFile'] });
-            if (!res.canceled && res.filePaths.length > 0) {
-                try {
-                    const imported = JSON.parse(fs.readFileSync(res.filePaths[0], 'utf-8'));
-                    if (!Array.isArray(imported)) throw new Error('No es una lista de cuentas');
-                    writeAccounts(imported);
-                    loadAccounts(); // readAccounts() migra y cifra lo importado
-                } catch (e) {
-                    console.error('Error importando cuentas', e);
-                    showNeonNotification(t('importError'));
+            try {
+                const res = await platform.importAccounts();
+                if (res.canceled) return;
+                const imported = JSON.parse(res.contents);
+                if (!Array.isArray(imported)) throw new Error('No es una lista de cuentas');
+                for (const account of imported) {
+                    if (!account || typeof account !== 'object') continue;
+                    if (!account.id) account.id = newAccountId();
+                    if (account.password && !account.passwordEnc) {
+                        await setAccountPassword(account, account.password);
+                    }
                 }
+                if (!await writeAccounts(imported)) return;
+                loadAccounts();
+            } catch (e) {
+                console.error('Error importando cuentas', e);
+                showNeonNotification(e.code === 'SAFE_STORAGE_UNAVAILABLE'
+                    ? t('secureStorageUnavailable')
+                    : t('importError'));
             }
         });
 
@@ -5133,24 +5296,23 @@
         applyViewMode(settings.viewMode);
         pushTrayConfig();
         applyLanguage();
-        syncWithGameClient();
-        setInterval(syncWithGameClient, 5000);
-        pollGameflowPhase();
-        setInterval(pollGameflowPhase, 750);
+        if (lcuPollTimer !== null) clearTimeout(lcuPollTimer);
+        runLcuPolling();
         if (accountsRecovered) showNeonNotification(t('accountsRecovered'));
+        if (legacyPasswordsUnencrypted) showNeonNotification(t('secureStorageUnavailable'));
         // Refresca la ruta del inicio con Windows: si la app se actualiza y cambia de nombre o de
         // carpeta, la entrada que registró la versión anterior quedaría apuntando a un .exe que ya no existe.
-        // (Solo en la app instalada: en desarrollo registraría electron.exe y pisaría la buena.)
-        if (settings.launchAtStartup && remoteApp.isPackaged) applySystemSettings();
+        // (Solo en la app instalada: en desarrollo registraría el ejecutable de desarrollo.)
+        if (settings.launchAtStartup && platform.packaged) void applySystemSettings();
 
         // ---------- Búsqueda de actualizaciones (GitHub Releases) ----------
         // Cambia esto por tu repositorio: publica cada versión como Release con tag "v3.0.3" o "3.0.3".
-        const UPDATE_REPO = 'Dulciiss/league-accounts-clone';
+        const UPDATE_REPO = 'Dulciiss/aurum-accounts';
         const UPDATE_CHECK_EVERY_MS = 6 * 60 * 60 * 1000; // cada 6 h mientras la app está abierta
 
         const btnCheckUpdates = document.getElementById('btn-check-updates');
         const updateStatusEl = document.getElementById('update-status');
-        // state: 'idle' | 'checking' | 'latest' | 'available' | 'downloading' | 'ready' | 'error'
+        // state: 'idle' | 'checking' | 'latest' | 'available' | 'error'
         let updateState = { state: 'idle', version: null, url: null };
 
         function compareVersions(a, b) {
@@ -5163,13 +5325,7 @@
             return 0;
         }
 
-        // Instalador: la actualización se descarga e instala desde la propia app (ver updater.js).
-        // Portable / modo desarrollo: se avisa y se abre la página de la release.
-        let selfUpdate = false;
         let silentCheck = false;
-        ipcRenderer.invoke('update:capabilities')
-            .then(c => { selfUpdate = !!(c && c.selfUpdate); })
-            .catch(() => { /* sin actualización automática */ });
 
         // Primera línea del error, acortada: permite saber por qué falló (red, 404, release incompleta...)
         function errorDetail(message) {
@@ -5178,23 +5334,18 @@
         }
 
         // ---------- Aviso de actualización ----------
-        // Ventana en el centro que no desaparece sola: el usuario elige "Actualizar ahora" o "Más tarde".
-        // Con "Más tarde" queda un botón fijo en la barra superior y la ventana vuelve a salir en la próxima
-        // comprobación automática (al arrancar y cada 6 h). No se muestra encima de un login, de los ajustes,
-        // del panel de cuentas ni de otra confirmación: espera a que se cierren.
+        // Ventana de aviso que permite abrir la página de la release o posponer la actualización.
+        // No se muestra encima de otras ventanas modales; espera a que se cierren.
         const updateModal = document.getElementById('update-modal');
         const updateModalTitle = document.getElementById('update-modal-title');
         const updateModalText = document.getElementById('update-modal-text');
-        const updateProgress = document.getElementById('update-progress');
-        const updateProgressBar = document.getElementById('update-progress-bar');
         const updateLaterBtn = document.getElementById('update-later');
         const updateActionBtn = document.getElementById('update-action');
         const updatePill = document.getElementById('update-pill');
         const updatePillVersion = document.getElementById('update-pill-version');
         const updatePillRingProgress = document.querySelector('.tb-update-pill-ring-progress');
-const RING_CIRCUMFERENCE = 2 * Math.PI * 9; // 56.55
-let updateDismissed = true;   // true = no hay que enseñar la ventana (aún no toca o ya la pospuso)
-        let updateWanted = false;     // el usuario ya pidió actualizar (para enseñar el resultado o el error)
+        const RING_CIRCUMFERENCE = 2 * Math.PI * 9; // 56.55
+        let updateDismissed = true;
         let updateModalTimer = null;
 
         function updateOverlayBusy() {
@@ -5202,63 +5353,33 @@ let updateDismissed = true;   // true = no hay que enseñar la ventana (aún no 
                 || confirmModal.style.display === 'flex' || loginOverlay.classList.contains('open');
         }
 
-        function startUpdateDownload() {
-            updateWanted = true;
-            silentCheck = false;
-            ipcRenderer.send('update:download');
-        }
-
         function postponeUpdate() {
             updateDismissed = true;
-            updateWanted = false;
             renderUpdateModal();
         }
 
         function fillUpdateModal() {
-            const { state, version, percent, url } = updateState;
+            const { version, url } = updateState;
             const fill = (v) => t(v).replace('{version}', () => version);
-            updateProgress.style.display = 'none';
             updateLaterBtn.style.display = '';
             updateActionBtn.style.display = '';
             updateLaterBtn.textContent = t('updLater');
             updateLaterBtn.onclick = postponeUpdate;
 
-            if (state === 'available') {
-                updateModalTitle.textContent = t('updModalTitle');
-                updateModalText.textContent = fill('updModalText');
-                if (selfUpdate) {
-                    updateActionBtn.textContent = t('updNow');
-                    updateActionBtn.onclick = startUpdateDownload;
-                } else {
-                    updateActionBtn.textContent = t('updDownload');
-                    updateActionBtn.onclick = () => { shell.openExternal(url); postponeUpdate(); };
-                }
-            } else if (state === 'downloading') {
-                updateModalTitle.textContent = t('updModalTitle');
-                updateModalText.textContent = `${t('updDownloading')} ${percent || 0}%`;
-                updateProgress.style.display = 'block';
-                updateProgressBar.style.width = `${percent || 0}%`;
-                updateLaterBtn.style.display = 'none';
-                updateActionBtn.style.display = 'none';
-            } else if (state === 'ready') {
-                updateModalTitle.textContent = t('updReady');
-                updateModalText.textContent = fill('updReadyText');
-                updateActionBtn.textContent = t('updRestart');
-                updateActionBtn.onclick = () => ipcRenderer.send('update:install');
-            } else if (state === 'error') {
-                updateModalTitle.textContent = t('updFailedTitle');
-                updateModalText.textContent = t('updError') + errorDetail(updateState.message);
-                updateLaterBtn.textContent = t('closeBtn');
-                updateActionBtn.textContent = t('loginRetry');
-                updateActionBtn.onclick = startUpdateDownload;
-            }
+            updateModalTitle.textContent = t('updModalTitle');
+            updateModalText.textContent = fill('updModalText');
+            updateActionBtn.textContent = t('updDownload');
+            updateActionBtn.onclick = () => {
+                platform.openExternal(url).catch(error => console.error('No se pudo abrir la release:', error));
+                postponeUpdate();
+            };
         }
 
         function renderUpdateModal() {
             clearTimeout(updateModalTimer);
             const { state, version } = updateState;
-            const pending = ['available', 'downloading', 'ready'].includes(state);
-            const wantModal = !updateDismissed && (pending || (state === 'error' && updateWanted));
+            const pending = state === 'available';
+            const wantModal = !updateDismissed && pending;
             const wasOpen = updateModal.style.display === 'flex';
             let showModal = wantModal;
             if (wantModal && updateOverlayBusy()) {
@@ -5284,16 +5405,16 @@ let updateDismissed = true;   // true = no hay que enseñar la ventana (aún no 
 
         updatePill.addEventListener('click', () => { updateDismissed = false; renderUpdateModal(); });
         document.addEventListener('keydown', (e) => {
-            if (e.key === 'Escape' && updateModal.style.display === 'flex' && updateState.state !== 'downloading') postponeUpdate();
+            if (e.key === 'Escape' && updateModal.style.display === 'flex') postponeUpdate();
         });
 
         function updateBusy() {
-            return ['checking', 'downloading', 'ready'].includes(updateState.state);
+            return updateState.state === 'checking';
         }
 
         function renderUpdateStatus() {
-            const { state, version, url, percent } = updateState;
-            btnCheckUpdates.disabled = state === 'checking' || state === 'downloading';
+            const { state, version, url } = updateState;
+            btnCheckUpdates.disabled = state === 'checking';
             btnCheckUpdates.classList.toggle('checking', state === 'checking');
             updateStatusEl.className = 'update-status';
             updateStatusEl.innerHTML = '';
@@ -5312,59 +5433,19 @@ let updateDismissed = true;   // true = no hay que enseñar la ventana (aún no 
                 label.textContent = `${t('updAvailable')} ${version}`;
                 const btn = document.createElement('button');
                 btn.className = 'update-download';
-                if (selfUpdate) {
-                    btn.textContent = t('updDownloadInstall');
-                    btn.addEventListener('click', startUpdateDownload);
-                } else {
-                    btn.textContent = t('updDownload');
-                    btn.addEventListener('click', () => shell.openExternal(url));
-                }
-                updateStatusEl.append(label, btn);
-            } else if (state === 'downloading') {
-                updateStatusEl.classList.add('available');
-                updateStatusEl.textContent = `${t('updDownloading')} ${percent || 0}%`;
-            } else if (state === 'ready') {
-                updateStatusEl.classList.add('available');
-                const label = document.createElement('span');
-                label.textContent = `${t('updReady')} (${version})`;
-                const btn = document.createElement('button');
-                btn.className = 'update-download';
-                btn.textContent = t('updRestart');
-                btn.addEventListener('click', () => ipcRenderer.send('update:install'));
+                btn.textContent = t('updDownload');
+                btn.addEventListener('click', () => {
+                    platform.openExternal(url).catch(error => console.error('No se pudo abrir la release:', error));
+                });
                 updateStatusEl.append(label, btn);
             }
             renderUpdateModal();
         }
 
-        // Estados que llegan del proceso principal (solo instalador)
-        ipcRenderer.on('update:state', (event, s) => {
-            if (s.state === 'checking') {
-                updateState = { state: 'checking', version: null, url: null };
-            } else if (s.state === 'available') {
-                updateState = { state: 'available', version: s.version, url: null };
-                if (silentCheck) updateDismissed = false;   // aviso automático: sale la ventana
-            } else if (s.state === 'latest') {
-                updateState = { state: 'latest', version: null, url: null };
-            } else if (s.state === 'downloading') {
-                updateState = { state: 'downloading', version: updateState.version, url: null, percent: s.percent };
-            } else if (s.state === 'ready') {
-                updateState = { state: 'ready', version: s.version, url: null };
-                if (updateWanted) updateDismissed = false;   // lo pidió el usuario: ofrecer reiniciar
-            } else if (s.state === 'error') {
-                console.error('Error de actualización:', s.message);
-                updateState = { state: silentCheck ? 'idle' : 'error', version: null, url: null, message: s.message };
-            }
-            renderUpdateStatus();
-        });
-
         // silent = true: solo avisa (con un toast) si hay una versión nueva
         async function checkForUpdates({ silent = false } = {}) {
             if (updateBusy()) return;
             silentCheck = silent;
-            if (selfUpdate) {
-                ipcRenderer.send('update:check');
-                return;
-            }
             updateState = { state: 'checking', version: null, url: null };
             renderUpdateStatus();
             try {
@@ -5374,8 +5455,10 @@ let updateDismissed = true;   // true = no hay que enseñar la ventana (aún no 
                 if (!res.ok) throw new Error(`HTTP ${res.status}`);
                 const release = await res.json();
                 const latest = String(release.tag_name || '').replace(/^v/i, '');
-                if (latest && compareVersions(latest, remoteApp.getVersion()) > 0) {
-                    updateState = { state: 'available', version: latest, url: release.html_url };
+                if (latest && compareVersions(latest, platform.version) > 0) {
+                    const url = new URL(release.html_url);
+                    if (url.origin !== 'https://github.com') throw new Error('La URL de la release no es de confianza.');
+                    updateState = { state: 'available', version: latest, url: url.href };
                     if (silent) updateDismissed = false;   // aviso automático: sale la ventana
                 } else {
                     updateState = { state: 'latest', version: null, url: null };
@@ -5456,6 +5539,7 @@ let updateDismissed = true;   // true = no hay que enseñar la ventana (aún no 
         document.getElementById('auto-refresh-box').addEventListener('click', runRefresh);
 
         setInterval(() => {
+            if (document.hidden) return;
             if (isRefreshing) return;
             if (settings.autoRefresh) {
                 secondsRemaining--;
@@ -5469,3 +5553,7 @@ let updateDismissed = true;   // true = no hay que enseñar la ventana (aún no 
 
         updateTimerLabel();
         updateUpdatePillRing();
+}).catch(error => {
+    console.error('No se pudo inicializar Aurum Accounts:', error);
+    window.alert(`Aurum Accounts could not start: ${error && error.message ? error.message : error}`);
+});

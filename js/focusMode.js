@@ -72,6 +72,18 @@
         }
     }
 
+    function startTimer() {
+        if (timer === null && active && !document.hidden) timer = setInterval(publish, 1000);
+    }
+
+    function onVisibilityChange() {
+        if (document.hidden) stopTimer();
+        else {
+            startTimer();
+            publish();
+        }
+    }
+
     function updateGameState(gameState = {}) {
         const previousPhase = phase;
         const nextPhase = String(gameState.phase || '').trim();
@@ -101,7 +113,7 @@
         }
 
         if (active) {
-            if (timer === null) timer = setInterval(publish, 1000);
+            startTimer();
         } else {
             stopTimer();
         }
@@ -117,5 +129,6 @@
         return updateGameState({ phase, queueId, queueName, accountLabel, startedAt: gameStartedAt });
     }
 
+    document.addEventListener('visibilitychange', onVisibilityChange);
     window.aurumFocusMode = Object.freeze({ getState, setEnabled, updateGameState });
 })();

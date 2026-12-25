@@ -146,6 +146,8 @@
         footer .links { display: flex; gap: 20px; justify-content: center; flex-wrap: wrap; margin-bottom: 16px; font-size: 14px; }
         footer .links a { color: var(--text); text-decoration: none; }
         footer .links a:hover { color: var(--gold-2); }
+        footer .public-stats { color: var(--muted); font-size: 12px; }
+        footer .public-stats strong { color: var(--text); font-variant-numeric: tabular-nums; }
         footer p { max-width: 760px; margin: 0 auto 8px; }
 
         @media (max-width: 720px) {
@@ -167,7 +169,7 @@
             <a class="link" href="#seguridad" data-i="navSecurity">Seguridad</a>
             <a class="link" href="#descargar" data-i="navDownload">Descargar</a>
             <a class="link" href="#faq" data-i="navFaq">Preguntas</a>
-            <a class="link" data-repo="" href="https://github.com/Dulciiss/league-accounts-clone" target="_blank" rel="noopener">GitHub</a>
+            <a class="link" data-repo="" href="https://github.com/Dulciiss/aurum-accounts" target="_blank" rel="noopener">GitHub</a>
             <button class="lang-btn" id="lang-btn" type="button" aria-label="Idioma / Language">EN</button>
         </div>
     </header>
@@ -181,11 +183,11 @@
                 <h1 data-i-html="h1">Todas tus cuentas, <em>a un clic.</em></h1>
                 <p class="lead" data-i="lead">Guarda tus cuentas, mira sus rangos de un vistazo e inicia sesión automáticamente. Gratis, de código abierto y con tus contraseñas cifradas en tu propio equipo.</p>
                 <div class="cta">
-                    <a class="btn btn-primary" data-dl="setup" href="https://github.com/Dulciiss/league-accounts-clone/releases/latest">
+                    <a class="btn btn-primary" data-dl="setup" href="https://github.com/Dulciiss/aurum-accounts/releases/latest">
                         <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12"/><path d="m7 11 5 5 5-5"/><path d="M5 20h14"/></svg>
                         <span data-i="dlWindows">Descargar para Windows</span>
                     </a>
-                    <a class="btn btn-ghost" data-dl="portable" href="https://github.com/Dulciiss/league-accounts-clone/releases/latest" data-i="dlPortableShort">Versión portable</a>
+                    <a class="btn btn-ghost" data-dl="portable" href="https://github.com/Dulciiss/aurum-accounts/releases/latest" data-i="dlPortableShort">Versión portable</a>
                 </div>
                 <p class="meta"><b id="ver-label"></b><span id="ver-sep" hidden> · </span><span data-i="metaReq">Windows 10/11 (64 bits) · Gratis · Licencia MIT</span></p>
 
@@ -260,14 +262,14 @@
                         <span class="tag" data-i="dlRecommended">Recomendado</span>
                         <h3 data-i="dlSetupT">Instalador</h3>
                         <p data-i="dlSetupP">Se instala como cualquier programa y se actualiza solo cuando sale una versión nueva.</p>
-                        <a class="btn btn-primary" data-dl="setup" href="https://github.com/Dulciiss/league-accounts-clone/releases/latest" data-i="dlSetupBtn">Descargar instalador</a>
+                        <a class="btn btn-primary" data-dl="setup" href="https://github.com/Dulciiss/aurum-accounts/releases/latest" data-i="dlSetupBtn">Descargar instalador</a>
                         <div class="size" data-size="setup"></div>
                     </div>
                     <div class="card">
                         <span class="tag plain" data-i="dlNoInstall">Sin instalación</span>
                         <h3 data-i="dlPortT">Portable</h3>
                         <p data-i="dlPortP">Un solo archivo que ejecutas donde quieras. Las actualizaciones hay que descargarlas a mano (la app te avisa).</p>
-                        <a class="btn btn-ghost" data-dl="portable" href="https://github.com/Dulciiss/league-accounts-clone/releases/latest" data-i="dlPortBtn">Descargar portable</a>
+                        <a class="btn btn-ghost" data-dl="portable" href="https://github.com/Dulciiss/aurum-accounts/releases/latest" data-i="dlPortBtn">Descargar portable</a>
                         <div class="size" data-size="portable"></div>
                     </div>
                 </div>
@@ -305,9 +307,13 @@
                 </a>
             </section>
             <div class="links">
-                <a data-repo="" href="https://github.com/Dulciiss/league-accounts-clone" target="_blank" rel="noopener" data-i="fGithub">Código en GitHub</a>
-                <a data-repo="/releases" href="https://github.com/Dulciiss/league-accounts-clone/releases" target="_blank" rel="noopener" data-i="fReleases">Todas las versiones</a>
-                <a data-repo="/issues" href="https://github.com/Dulciiss/league-accounts-clone/issues" target="_blank" rel="noopener" data-i="fIssues">Informar de un problema</a>
+                <a data-repo="" href="https://github.com/Dulciiss/aurum-accounts" target="_blank" rel="noopener" data-i="fGithub">Código en GitHub</a>
+                <a data-repo="/releases" href="https://github.com/Dulciiss/aurum-accounts/releases" target="_blank" rel="noopener" data-i="fReleases">Todas las versiones</a>
+                <a data-repo="/issues" href="https://github.com/Dulciiss/aurum-accounts/issues" target="_blank" rel="noopener" data-i="fIssues">Informar de un problema</a>
+            </div>
+            <div class="links public-stats" aria-label="Estadísticas públicas">
+                <span>Online: <strong id="web-online-count">—</strong></span>
+                <span>Descargas: <strong id="web-release-download-count">—</strong></span>
             </div>
             <p data-i="fLegal">Aurum Accounts es un proyecto de la comunidad. No está respaldado por Riot Games y no refleja las opiniones de Riot Games ni de nadie que participe oficialmente en la producción o gestión de sus propiedades. Riot Games, League of Legends y todas las propiedades asociadas son marcas comerciales o marcas registradas de Riot Games, Inc. No está afiliado a OP.GG.</p>
             <p>© 2026 Dulciiss · <span data-i="fLicense">Licencia MIT</span></p>
@@ -316,7 +322,7 @@
 
     <script>
         // ====== Ajusta aquí el repositorio si cambia de nombre ======
-        const REPO = 'Dulciiss/league-accounts-clone';
+        const REPO = 'Dulciiss/aurum-accounts';
         const REPO_URL = 'https://github.com/' + REPO;
         // Pega aquí el enlace de invitación permanente del servidor de soporte.
         const DISCORD_INVITE_URL = 'https://discord.gg/WQU82EZNtD';
@@ -451,6 +457,56 @@
                 }
             })
             .catch(() => { /* se quedan los enlaces a la página de la release */ });
+    </script>
+    <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+    <script>
+        const publicStatsScriptBase = location.protocol === 'file:'
+            ? '../js/'
+            : 'https://dulciiss.github.io/aurum-accounts/js/';
+        document.write(`<script src="${publicStatsScriptBase}supabaseConfig.js"><\/script>`);
+        document.write(`<script src="${publicStatsScriptBase}publicStats.js"><\/script>`);
+    </script>
+    <script>
+        (() => {
+            if (!window.AurumPublicStats) {
+                console.error('El helper de estadísticas públicas no se pudo cargar.');
+                return;
+            }
+            const onlineLabel = document.getElementById('web-online-count');
+            const downloadsLabel = document.getElementById('web-release-download-count');
+            let stopWatching = null;
+            if (window.supabase && window.aurumSupabaseConfig) {
+                try {
+                    const client = window.supabase.createClient(
+                        window.aurumSupabaseConfig.url,
+                        window.aurumSupabaseConfig.publicKey,
+                        {
+                            auth: { autoRefreshToken: false, persistSession: false, detectSessionInUrl: false },
+                            realtime: { params: { eventsPerSecond: 2 } }
+                        }
+                    );
+                    stopWatching = window.AurumPublicStats.watchOnlineUsers(client, count => {
+                        onlineLabel.textContent = Number.isSafeInteger(count) ? count.toLocaleString() : '—';
+                    }, status => {
+                        if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+                            console.warn('El canal web de usuarios online no está disponible:', status);
+                        }
+                    });
+                } catch (error) {
+                    console.error('No se pudo iniciar Presence en la web:', error);
+                }
+            } else {
+                console.warn('El SDK público de Supabase no se pudo cargar; solo se omite el contador online.');
+            }
+            window.AurumPublicStats.getReleaseDownloads({ repo: REPO }).then(count => {
+                downloadsLabel.textContent = Number.isSafeInteger(count) ? count.toLocaleString() : '—';
+            });
+            window.addEventListener('beforeunload', () => {
+                if (stopWatching) {
+                    stopWatching().catch(error => console.error('No se pudo limpiar Presence en la web:', error));
+                }
+            }, { once: true });
+        })();
     </script>
 </body>
 </html>

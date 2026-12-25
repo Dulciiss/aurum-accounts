@@ -188,5 +188,5 @@ body {
     -ms-overflow-style: none; /* IE / Edge */
 }
 .lang-dropdown::-webkit-scrollbar {
-    display: none; /* Chrome, Safari, Electron */
+    display: none; /* Chromium/WebView2 and Safari */
 }

@@ -14,15 +14,17 @@
 
 ## Español
 
-Aplicación de escritorio (Electron) para guardar todas tus cuentas de League of Legends, ver su rango de un vistazo e iniciar sesión con un clic.
+Aplicación de escritorio (Tauri + Rust) para guardar todas tus cuentas de League of Legends, ver su rango de un vistazo e iniciar sesión con un clic.
 
 ### Características
 
 - **Tarjetas de cuenta** con icono de invocador, nivel, región y rangos de **Solo/Duo** y **Flex** (con barra de LP y, si está disponible, la temporada pasada).
 - **Inicio de sesión automático** en el Riot Client con un clic, en dos modos: abrir el Riot Client y escribir allí las credenciales, o escribirlas en la ventana anterior.
 - **Abrir el juego** automáticamente tras iniciar sesión (opcional, en Ajustes).
-- **Sincronización con el cliente de League of Legends**: detecta cada 5 segundos la cuenta activa y actualiza Riot ID, región, nivel, avatar y rango/LP cuando están disponibles. Si no está guardada, puedes importar la ficha sin credenciales y añadirlas después.
+- **Sincronización con el cliente de League of Legends**: detecta la cuenta activa con polling adaptativo (5 segundos con el LCU respondiendo, más lento al estar offline o fallar) y actualiza Riot ID, región, nivel, avatar y rango/LP cuando están disponibles. Si no está guardada, puedes importar la ficha sin credenciales y añadirlas después.
 - **Rangos y estadísticas desde OP.GG**: campeones más jugados y últimas partidas. Se actualizan solos cada 15 minutos por defecto (configurable de 5 a 1440 minutos), acompañados de una **barra circular de recarga** animada.
+- **Estadísticas públicas**: usuarios online mediante Supabase Realtime Presence y descargas sumadas desde los assets de las releases públicas de GitHub (caché local de 15 minutos).
+- **Privacidad y condiciones de uso**: [Política de Privacidad](./PRIVACY.md) y [Condiciones del Servicio](./TERMS.md).
 - **Buscar, filtrar por región y ordenar** por rango, nombre u orden manual.
 - **Organizar cuentas** con etiquetas múltiples y grupos personalizados; filtra por grupos o etiquetas, y reordena manualmente con los controles de subir/bajar.
 - **Vista compacta en lista** además de las tarjetas. La vista elegida se conserva al volver a abrir la aplicación.
@@ -45,7 +47,7 @@ Aplicación de escritorio (Electron) para guardar todas tus cuentas de League of
 - **Importar y exportar** tu lista de cuentas.
 - **10 idiomas**: español, inglés, francés, alemán, portugués, ruso, turco, chino, japonés y coreano.
 - Opciones de **iniciar con Windows** y **empezar minimizado**.
-- **Actualizaciones automáticas**: con el instalador, la app descarga e instala las nuevas versiones desde las releases de GitHub; el Portable avisa y abre la descarga.
+- **Actualizaciones**: la app consulta las releases públicas de GitHub y abre la página de descarga; el actualizador automático de Tauri queda pendiente de firma y publicación de su endpoint.
 - Atajos: `Ctrl + N` añade una cuenta, `Ctrl + F` busca, `F11` pantalla completa.
 
 ### Instalación
@@ -71,30 +73,45 @@ Para habilitar Aurum Match global en una instancia Supabase:
 
 La clave `sb_publishable_...` incluida en el renderer es una clave pública de cliente y no debe sustituirse por una `service_role` o un secreto. La privacidad y autorización dependen de RLS, no de ocultar esa clave.
 
+### Rendimiento y estadísticas públicas
+
+La presencia usa el canal dedicado `public:aurum-online`, rastrea solo una sesión efímera por ventana y elimina la suscripción al salir. El contador de descargas recorre las páginas de la API pública de Releases, suma los `download_count` de assets y conserva la última respuesta válida durante 15 minutos; si GitHub no responde, muestra la última caché o `—`. El helper compartido está en `js/publicStats.js` y se reutiliza desde el sitio web.
+
+El polling del LCU se programa en una sola cadena asíncrona (sin llamadas solapadas), consulta cada 5 segundos cuando el cliente responde y retrocede hasta 30 segundos ante errores; cuando el cliente no está disponible se reduce a una consulta cada 15 segundos. Los canvas de Poro Dodge y del cofre detienen sus frames cuando la página está oculta y se limpian al cerrar el modal.
+
+### Runtime Tauri
+
+La aplicación de esta rama usa Tauri y Rust; Electron, su puente IPC y su empaquetado se han retirado del código fuente. `js/platform.js` conecta el renderer a los comandos nativos de datos, keyring, metadata, League Client, LCU, bandeja, diálogos y otras capacidades. Ejecuta `npm run tauri:prepare` para preparar el frontend. La lista de comprobaciones y las limitaciones de publicación están en [`src-tauri/README.md`](./src-tauri/README.md).
+
+Las releases ya publicadas no se modifican. Las credenciales antiguas cifradas con DPAPI de una versión Electron no se descifran en Rust: si no existe una entrada en el keyring, se solicita reintroducir la contraseña y solo se actualiza el registro tras guardarla de forma segura.
+
 ### Seguridad y privacidad
 
-- **Las contraseñas se guardan cifradas** con la protección de datos de Windows (DPAPI, a través de `safeStorage` de Electron). Solo pueden descifrarse con **tu mismo usuario de Windows en este mismo equipo**.
+- **Las contraseñas nuevas se guardan en el keyring del sistema operativo.** Si falla el almacén seguro, no se escriben en claro. Al eliminar o reemplazar cuentas, también se limpian las credenciales asociadas.
 - Los datos (`accounts.json` y `settings.json`) se guardan **en local**, en la carpeta de datos de la aplicación. Puedes abrirla desde **Ajustes → Abrir carpeta de datos**.
 - La app **no envía tus credenciales a ningún servidor**: solo las escribe en el Riot Client de tu propio PC, simulando el teclado mediante PowerShell.
-- La aplicación se conecta a **OP.GG** (rangos y estadísticas), **Riot Data Dragon** y **Community Dragon** (imágenes de campeones y emblemas de rango), **GitHub** (actualizaciones), **Supabase** (solo las publicaciones globales de Aurum Match, después del consentimiento explícito) y las API locales del Riot Client (`127.0.0.1`). Supabase usa autenticación anónima y políticas RLS; nunca se envían las credenciales de las cuentas. Los anuncios con más de dos horas dejan de ser visibles en el tablón, aunque sus filas permanecen en la base de datos hasta que se eliminen o se configure una tarea de limpieza.
-- **Copias de seguridad:** al exportar se copia `accounts.json`, con las contraseñas cifradas para tu usuario de Windows. Si lo importas en otro equipo o usuario, tendrás que volver a introducirlas. **Importar reemplaza la lista actual de cuentas.**
+- La aplicación se conecta a **OP.GG** (rangos y estadísticas), **Riot Data Dragon** y **Community Dragon** (imágenes de campeones y emblemas de rango), **GitHub** (actualizaciones y conteo público de descargas), **Supabase** (Presence efímero para el contador online y publicaciones globales de Aurum Match tras consentimiento explícito) y las API locales del Riot Client (`127.0.0.1`). Supabase usa una clave pública de cliente y políticas RLS para los anuncios; nunca se envían las credenciales de las cuentas. Los anuncios con más de dos horas dejan de ser visibles en el tablón, aunque sus filas permanecen en la base de datos hasta que se eliminen o se configure una tarea de limpieza.
+- **Copias de seguridad:** al exportar se copia la lista local de cuentas; las contraseñas del keyring no se exportan. Si importas la lista en otro equipo o usuario, tendrás que volver a introducirlas. **Importar reemplaza la lista actual de cuentas.**
 - **Protección de datos:** `accounts.json` se escribe de forma segura y la app guarda una copia automática (`accounts.json.bak`). Si el archivo se daña, la app restaura la última copia buena y te avisa.
 - **No subas nunca tu `accounts.json` a ningún sitio público.** Está incluido en el `.gitignore` de este proyecto.
 
 ### Desarrollo
 
-Requisitos: [Node.js](https://nodejs.org/) (LTS) y Windows.
+Requisitos: [Node.js](https://nodejs.org/) (LTS), [Rust](https://www.rust-lang.org/tools/install), dependencias de Tauri y Windows 10/11.
 
-```bash
-npm install        # instalar dependencias
-npm start          # ejecutar en modo desarrollo
-npm run build      # generar Portable e instalador en la carpeta dist/
+```powershell
+npm ci
+npm run tauri:prepare
+cargo fmt --manifest-path src-tauri\Cargo.toml -- --check
+cargo check --manifest-path src-tauri\Cargo.toml
+cargo test --manifest-path src-tauri\Cargo.toml
+npx @tauri-apps/cli dev
 ```
 
 Estructura del proyecto:
 
 ```
-├── main.js              # proceso principal de Electron (ventana, cifrado de contraseñas)
+├── src-tauri/           # runtime, comandos y plugins nativos en Rust
 ├── index.html           # estructura de la interfaz
 ├── style.css            # estilos base
 ├── css/app.css          # estilos de la interfaz
@@ -107,33 +124,14 @@ Estructura del proyecto:
 
 **Añadir un idioma:** copia un bloque de `js/translations.js`, cambia el código y traduce los valores; después añade el idioma a los desplegables de `index.html`.
 
-**Publicar una versión (automático):**
+**Publicar una versión:**
 
 1. Cambia `version` en `package.json` (por ejemplo `1.0.1`) y haz commit.
 2. Crea y sube la etiqueta: `git tag v1.0.1` y `git push origin v1.0.1`. La etiqueta debe coincidir con `version`.
-3. GitHub Actions compila en Windows y publica la release con el instalador, el Portable y `latest.yml` (el archivo que usa la actualización automática).
-4. Después de publicarla, GitHub Actions envía sus notas a Discord. Configura el secreto del repositorio `DISCORD_WEBHOOK_URL` con una URL nueva de webhook. Organiza la descripción de la release con encabezados `## Novedades` y `## Correcciones`; los encabezados que incluyan “fix”, “bug” o “correcciones” se envían en el campo de correcciones.
+3. Construye y valida los artefactos Tauri en Windows antes de adjuntarlos manualmente a una release.
+4. El auto-updater de Tauri no se debe habilitar hasta configurar la clave de firma y el endpoint de releases; consulta [`src-tauri/README.md`](./src-tauri/README.md).
 
-Los usuarios con el instalador reciben la actualización la próxima vez que la app comprueba (al arrancar y cada 6 h) o al pulsar **Ajustes → Comprobar ahora**.
-
-**Firma de prueba para Windows (opcional):** `electron-builder` reconoce `CSC_LINK` y `CSC_KEY_PASSWORD`. Para probar la firma sin comprar un certificado, crea uno local de firma de código y exporta su clave privada a un PFX temporal:
-
-```powershell
-$cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=Aurum Accounts Local Test" -CertStoreLocation "Cert:\CurrentUser\My"
-$pfxPath = Join-Path $env:TEMP "aurum-accounts-test-signing.pfx"
-$pfxPassword = Read-Host "Contraseña temporal del PFX" -AsSecureString
-Export-PfxCertificate -Cert $cert -FilePath $pfxPath -Password $pfxPassword
-$env:CSC_LINK = $pfxPath
-$env:CSC_KEY_PASSWORD = [System.Net.NetworkCredential]::new("", $pfxPassword).Password
-npm.cmd run build:signed
-Remove-Item Env:CSC_LINK, Env:CSC_KEY_PASSWORD
-Remove-Item -LiteralPath $pfxPath
-Remove-Item -LiteralPath ("Cert:\CurrentUser\My\" + $cert.Thumbprint)
-```
-
-`build:signed` falla si no se proporcionan ambas variables; el certificado y el PFX no se guardan en el repositorio. Este certificado local sirve para verificar que los ejecutables quedan firmados, pero **no es de confianza para otros equipos ni elimina SmartScreen**.
-
-Para firmar en el flujo de releases con un certificado PFX, configura los secretos `WINDOWS_CSC_CERTIFICATE_BASE64` (contenido del PFX codificado en Base64) y `WINDOWS_CSC_KEY_PASSWORD` en GitHub Actions. Se puede generar el valor Base64 en PowerShell con `[Convert]::ToBase64String([System.IO.File]::ReadAllBytes("<ruta-al-pfx>"))`; el workflow restaura el PFX en el directorio temporal del runner, lo pasa a electron-builder mediante `CSC_LINK`/`CSC_KEY_PASSWORD` y lo elimina después de compilar. Sin esos secretos, la release se genera sin firmar. **No uses un certificado local de prueba como certificado de publicación.**
+Los instaladores y paquetes de releases anteriores son históricos y permanecen sin cambios; no se generan ya con los scripts Electron retirados.
 
 **WinGet:** los manifiestos versionados para la release existente `1.0.1` están en [`manifests/d/Dulciiss/AurumAccounts/1.0.1`](./manifests/d/Dulciiss/AurumAccounts/1.0.1). El hash SHA-256 está calculado contra el instalador publicado en GitHub. Para enviarlos, copia esa carpeta al mismo directorio de tu fork de `microsoft/winget-pkgs`, valida el manifiesto con `winget validate --manifest <ruta-a-la-carpeta>` y abre un pull request. Para cada versión, actualiza la carpeta y los manifiestos, publica primero el instalador en GitHub Releases y vuelve a calcular `InstallerSha256` desde ese archivo exacto; no reutilices el hash ni la URL de una versión anterior.
 
@@ -149,15 +147,16 @@ Aurum Accounts es un proyecto de la comunidad. **No está respaldado por Riot Ga
 
 ## English
 
-A desktop app (Electron) to keep all your League of Legends accounts in one place, see their ranks at a glance and sign in with one click.
+A desktop app (Tauri + Rust) to keep all your League of Legends accounts in one place, see their ranks at a glance and sign in with one click.
 
 ### Features
 
 - **Account cards** with summoner icon, level, region and **Solo/Duo** and **Flex** ranks (with LP bar and, when available, last season's rank).
 - **Automatic sign-in** to the Riot Client with one click, in two modes: open the Riot Client and type the credentials there, or type them into the previous window.
 - **Launch the game** automatically after signing in (optional, in Settings).
-- **League of Legends client sync**: checks every 5 seconds for the active account and updates its Riot ID, region, level, avatar and rank/LP when available. If it is not saved, you can import a profile without credentials and add them later.
+- **League of Legends client sync**: adaptive polling detects the active account (5 seconds while the LCU responds, backing off while offline or on failures) and updates its Riot ID, region, level, avatar and rank/LP when available. If it is not saved, you can import a profile without credentials and add them later.
 - **Ranks and stats from OP.GG**: most played champions and recent games. They refresh automatically every 15 minutes by default (configurable from 5 to 1440 minutes), accompanied by an animated **circular auto-refresh progress bar**.
+- **Public statistics**: online sessions through Supabase Realtime Presence and release downloads summed from GitHub's public asset counts, cached locally for 15 minutes.
 - **Search, filter by region and sort** by rank, name or manual order.
 - **Organize accounts** with multiple tags and custom groups; filter by groups or tags and manually reorder accounts with the move up/down controls.
 - **Compact list view** alongside the card grid. The selected view is restored when the app is reopened.
@@ -180,7 +179,7 @@ A desktop app (Electron) to keep all your League of Legends accounts in one plac
 - **Import and export** your account list.
 - **10 languages**: Spanish, English, French, German, Portuguese, Russian, Turkish, Chinese, Japanese and Korean.
 - **Start with Windows** and **start minimized** options.
-- **Automatic updates**: with the installer, the app downloads and installs new versions from GitHub releases; the Portable build notifies you and opens the download.
+- **Updates**: the app checks public GitHub releases and opens the download page; automatic Tauri updates require signing and a published update endpoint.
 - Shortcuts: `Ctrl + N` adds an account, `Ctrl + F` searches, `F11` toggles full screen.
 
 ### Installation
@@ -206,30 +205,41 @@ To enable the global board on a Supabase project:
 
 The renderer's `sb_publishable_...` key is a public client key; never replace it with a `service_role` key or secret. Privacy and authorization rely on RLS, not on hiding this key.
 
+The public Presence channel reports ephemeral sessions only; it is not associated with account credentials. Release downloads come from the paginated public GitHub Releases API and use the last valid local cache if the service is unavailable. Shared helper: `js/publicStats.js`.
+
+### Tauri runtime
+
+This branch now uses Tauri and Rust; Electron, its IPC bridge, and packaging have been removed from the source. `js/platform.js` connects the renderer to native commands for data, keyring credentials, metadata, League Client, LCU, tray, dialogs, and other capabilities. Run `npm run tauri:prepare` to prepare the frontend. See [`src-tauri/README.md`](./src-tauri/README.md) for validation and release limitations.
+
+Previously published releases remain unchanged. Legacy DPAPI-encrypted passwords from Electron are not decrypted in Rust: if the keyring has no matching entry, the app asks the user to re-enter the password and updates the record only after securely storing it.
+
 ### Security and privacy
 
-- **Passwords are stored encrypted** using Windows data protection (DPAPI, through Electron's `safeStorage`). They can only be decrypted by **the same Windows user on the same computer**.
+- **New passwords are stored in the operating-system keyring.** If secure storage fails, passwords are never written in plaintext. Credentials are cleaned up when accounts are deleted or replaced.
 - Data (`accounts.json` and `settings.json`) is stored **locally**, in the app's data folder. You can open it from **Settings → Open data folder**.
 - The app **does not send your credentials to any server**: it only types them into the Riot Client on your own PC, simulating the keyboard through PowerShell.
-- The app connects to **OP.GG** (ranks and stats), **Riot Data Dragon** and **Community Dragon** (champion images and rank emblems), **GitHub** (updates), **Supabase** (only global Aurum Match listings after explicit consent) and the Riot Client's local APIs (`127.0.0.1`). Supabase uses anonymous authentication and RLS; account credentials are never sent. Listings older than two hours are no longer visible on the board, though their database rows remain until deleted or a cleanup job is configured.
-- **Backups:** exporting copies `accounts.json`, with passwords encrypted for your Windows user. If you import it on another computer or user, you will need to enter them again. **Importing replaces the current account list.**
+- The app connects to **OP.GG** (ranks and stats), **Riot Data Dragon** and **Community Dragon** (champion images and rank emblems), **GitHub** (updates and public download totals), **Supabase** (ephemeral Presence for the online counter and global Aurum Match listings after explicit consent) and the Riot Client's local APIs (`127.0.0.1`). Supabase uses a public client key and RLS policies for listings; account credentials are never sent. Listings older than two hours are no longer visible on the board, though their database rows remain until deleted or a cleanup job is configured.
+- **Backups:** exporting copies the local account list; keyring passwords are not exported. If you import it on another computer or user, you will need to enter them again. **Importing replaces the current account list.**
 - **Data protection:** `accounts.json` is written safely and the app keeps an automatic backup (`accounts.json.bak`). If the file gets corrupted, the app restores the last good copy and lets you know.
 - **Never upload your `accounts.json` anywhere public.** It is already listed in this project's `.gitignore`.
 
 ### Development
 
-Requirements: [Node.js](https://nodejs.org/) (LTS) and Windows.
+Requirements: [Node.js](https://nodejs.org/) (LTS), [Rust](https://www.rust-lang.org/tools/install), Tauri dependencies and Windows 10/11.
 
-```bash
-npm install        # install dependencies
-npm start          # run in development mode
-npm run build      # build the Portable and installer into dist/
+```powershell
+npm ci
+npm run tauri:prepare
+cargo fmt --manifest-path src-tauri\Cargo.toml -- --check
+cargo check --manifest-path src-tauri\Cargo.toml
+cargo test --manifest-path src-tauri\Cargo.toml
+npx @tauri-apps/cli dev
 ```
 
 Project structure:
 
 ```
-├── main.js              # Electron main process (window, password encryption)
+├── src-tauri/           # native Rust runtime, commands and plugins
 ├── index.html           # UI structure
 ├── style.css            # base styles
 ├── css/app.css          # UI styles
@@ -242,33 +252,14 @@ Project structure:
 
 **Adding a language:** copy a block in `js/translations.js`, change the code and translate the values; then add the language to the dropdowns in `index.html`.
 
-**Publishing a version (automatic):**
+**Publishing a version:**
 
 1. Change `version` in `package.json` (for example `1.0.1`) and commit.
 2. Create and push the tag: `git tag v1.0.1` and `git push origin v1.0.1`. The tag must match `version`.
-3. GitHub Actions builds on Windows and publishes the release with the installer, the Portable build and `latest.yml` (the file the automatic update relies on).
-4. After publication, GitHub Actions sends the release notes to Discord. Configure the repository secret `DISCORD_WEBHOOK_URL` with a newly generated webhook URL. Use `## Novedades` and `## Correcciones` headings in the release description; headings containing “fix”, “bug” or “correcciones” are sent in the fixes field.
+3. Build and validate Tauri artifacts on Windows before attaching them manually to a release.
+4. Do not enable the Tauri updater until its signing key and release endpoint are configured; see [`src-tauri/README.md`](./src-tauri/README.md).
 
-Users with the installer get the update the next time the app checks (on startup and every 6 h) or when they press **Settings → Check now**.
-
-**Optional Windows test signing:** `electron-builder` recognizes `CSC_LINK` and `CSC_KEY_PASSWORD`. To test signing without purchasing a certificate, create a local code-signing certificate and export its private key to a temporary PFX:
-
-```powershell
-$cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=Aurum Accounts Local Test" -CertStoreLocation "Cert:\CurrentUser\My"
-$pfxPath = Join-Path $env:TEMP "aurum-accounts-test-signing.pfx"
-$pfxPassword = Read-Host "Temporary PFX password" -AsSecureString
-Export-PfxCertificate -Cert $cert -FilePath $pfxPath -Password $pfxPassword
-$env:CSC_LINK = $pfxPath
-$env:CSC_KEY_PASSWORD = [System.Net.NetworkCredential]::new("", $pfxPassword).Password
-npm.cmd run build:signed
-Remove-Item Env:CSC_LINK, Env:CSC_KEY_PASSWORD
-Remove-Item -LiteralPath $pfxPath
-Remove-Item -LiteralPath ("Cert:\CurrentUser\My\" + $cert.Thumbprint)
-```
-
-`build:signed` fails unless both variables are set; the certificate and PFX are not stored in the repository. This local certificate verifies that the executables are signed, but **is not trusted on other computers and does not remove SmartScreen warnings**.
-
-To sign release builds with a PFX, configure the GitHub Actions secrets `WINDOWS_CSC_CERTIFICATE_BASE64` (Base64-encoded PFX contents) and `WINDOWS_CSC_KEY_PASSWORD`. Generate the Base64 value in PowerShell with `[Convert]::ToBase64String([System.IO.File]::ReadAllBytes("<path-to-pfx>"))`; the workflow restores the PFX in the runner's temporary directory, passes it to electron-builder as `CSC_LINK`/`CSC_KEY_PASSWORD`, then deletes it. Without those secrets, releases remain unsigned. **Do not use a local test certificate for publishing.**
+Installers and packages from earlier releases are historical and remain unchanged; the retired Electron scripts no longer generate them.
 
 **WinGet:** versioned manifests for the existing `1.0.1` release are in [`manifests/d/Dulciiss/AurumAccounts/1.0.1`](./manifests/d/Dulciiss/AurumAccounts/1.0.1). The SHA-256 was calculated from the installer published on GitHub. To submit, copy this directory into the same path in a fork of `microsoft/winget-pkgs`, validate it with `winget validate --manifest <path-to-directory>`, and open a pull request. For each new version, update the directory and manifests, publish the installer to GitHub Releases first, and recalculate `InstallerSha256` from that exact file; never reuse an old version's hash or URL.
 

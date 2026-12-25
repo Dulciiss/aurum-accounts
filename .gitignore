@@ -140,3 +140,8 @@ accounts.json
 accounts-backup*.json
 settings.json
 LeagueAccountsClone.bat
+
+# Tauri build artifacts
+/src-tauri/target/
+/src-tauri/gen/schemas/
+/src-tauri/ui/

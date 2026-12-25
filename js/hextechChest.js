@@ -231,10 +231,12 @@
         }));
         let frame = null;
         let cancelled = false;
-        const startedAt = performance.now();
+        let completed = false;
+        let startedAt = performance.now();
+        let pausedAt = document.hidden ? startedAt : null;
 
         function draw(now) {
-            if (cancelled) return;
+            if (cancelled || document.hidden) return;
             const progress = Math.min(1, (now - startedAt) / duration);
             const eased = 1 - (1 - progress) ** 3;
             context.clearRect(0, 0, width, height);
@@ -296,13 +298,31 @@
             context.restore();
 
             if (progress < 1) frame = requestAnimationFrame(draw);
-            else if (typeof onComplete === 'function') onComplete();
+            else {
+                completed = true;
+                if (typeof onComplete === 'function') onComplete();
+            }
         }
 
-        frame = requestAnimationFrame(draw);
+        function onVisibilityChange() {
+            if (document.hidden) {
+                if (frame !== null) cancelAnimationFrame(frame);
+                frame = null;
+                pausedAt = performance.now();
+            } else if (!cancelled && !completed) {
+                if (pausedAt !== null) startedAt += performance.now() - pausedAt;
+                pausedAt = null;
+                if (frame === null) frame = requestAnimationFrame(draw);
+            }
+        }
+
+        document.addEventListener('visibilitychange', onVisibilityChange);
+        if (!document.hidden) frame = requestAnimationFrame(draw);
         return () => {
             cancelled = true;
+            completed = true;
             if (frame !== null) cancelAnimationFrame(frame);
+            document.removeEventListener('visibilitychange', onVisibilityChange);
             context.clearRect(0, 0, width, height);
         };
     }
