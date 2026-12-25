@@ -1431,10 +1431,17 @@ fn main() {
                 event,
                 tauri::WindowEvent::Resized(_) | tauri::WindowEvent::Focused(_)
             ) {
+                let minimized = match window.is_minimized() {
+                    Ok(minimized) => minimized,
+                    Err(error) => {
+                        eprintln!("No se pudo consultar si la ventana está minimizada: {error}");
+                        return;
+                    }
+                };
                 let state = serde_json::json!({
                     "maximized": window.is_maximized().unwrap_or(false),
                     "fullscreen": window.is_fullscreen().unwrap_or(false),
-                    "minimized": window.is_minimized().unwrap_or(false)
+                    "minimized": minimized
                 });
                 let _ = window.emit("win:state", state);
             }
