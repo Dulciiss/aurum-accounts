@@ -1276,6 +1276,7 @@ fn riot_installs() -> Option<Value> {
     serde_json::from_str(&fs::read_to_string(path).ok()?).ok()
 }
 
+#[cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
