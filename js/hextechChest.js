@@ -231,10 +231,13 @@
         }));
         let frame = null;
         let cancelled = false;
-        const startedAt = performance.now();
+        let completed = false;
+        let startedAt = performance.now();
+        const isSuspended = () => document.hidden || window.aurumAppSuspended;
+        let pausedAt = isSuspended() ? startedAt : null;
 
         function draw(now) {
-            if (cancelled) return;
+            if (cancelled || isSuspended()) return;
             const progress = Math.min(1, (now - startedAt) / duration);
             const eased = 1 - (1 - progress) ** 3;
             context.clearRect(0, 0, width, height);
@@ -296,13 +299,37 @@
             context.restore();
 
             if (progress < 1) frame = requestAnimationFrame(draw);
-            else if (typeof onComplete === 'function') onComplete();
+            else {
+                completed = true;
+                if (typeof onComplete === 'function') onComplete();
+            }
         }
 
-        frame = requestAnimationFrame(draw);
+        function onVisibilityChange() {
+            if (isSuspended()) {
+                if (frame !== null) cancelAnimationFrame(frame);
+                frame = null;
+                if (pausedAt === null) pausedAt = performance.now();
+            } else if (!cancelled && !completed) {
+                if (pausedAt !== null) startedAt += performance.now() - pausedAt;
+                pausedAt = null;
+                if (frame === null) frame = requestAnimationFrame(draw);
+            }
+        }
+
+        function onWindowActivity() {
+            onVisibilityChange();
+        }
+
+        document.addEventListener('visibilitychange', onVisibilityChange);
+        window.addEventListener('aurum-window-activity', onWindowActivity);
+        if (!isSuspended()) frame = requestAnimationFrame(draw);
         return () => {
             cancelled = true;
+            completed = true;
             if (frame !== null) cancelAnimationFrame(frame);
+            document.removeEventListener('visibilitychange', onVisibilityChange);
+            window.removeEventListener('aurum-window-activity', onWindowActivity);
             context.clearRect(0, 0, width, height);
         };
     }

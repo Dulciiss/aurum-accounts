@@ -1,6 +1,6 @@
 {
   "name": "league-accounts",
-  "version": "1.0.6",
+  "version": "1.0.7",
   "description": "League of Legends Account Manager by Dulciiss",
   "author": "Dulciiss",
   "license": "MIT",
@@ -8,74 +8,10 @@
     "type": "git",
     "url": "https://github.com/Dulciiss/aurum-accounts.git"
   },
-  "main": "main.js",
   "scripts": {
-    "start": "electron .",
-    "build": "electron-builder --win --publish never",
-    "build:signed": "node scripts/require-signing-cert.js && electron-builder --win --publish never",
-    "release": "electron-builder --win --publish always",
-    "build:all": "electron-builder -w -m -l"
+    "tauri:prepare": "node scripts/prepare-tauri-frontend.js"
   },
   "dependencies": {
-    "@electron/remote": "^2.1.2",
-    "@supabase/supabase-js": "^2.119.0",
-    "electron-updater": "^6.3.0"
-  },
-  "devDependencies": {
-    "electron": "^44.8.0",
-    "electron-builder": "^26.15.3"
-  },
-  "build": {
-    "appId": "com.leagueaccounts.app",
-    "productName": "Aurum Accounts",
-    "directories": {
-      "output": "dist"
-    },
-    "publish": [
-      {
-        "provider": "github",
-        "owner": "Dulciiss",
-        "repo": "aurum-accounts",
-        "releaseType": "release"
-      }
-    ],
-    "win": {
-      "target": [
-        {
-          "target": "portable",
-          "arch": [
-            "x64"
-          ]
-        },
-        {
-          "target": "nsis",
-          "arch": [
-            "x64"
-          ]
-        }
-      ],
-      "icon": "icon.ico"
-    },
-    "portable": {
-      "artifactName": "Aurum-Accounts-${version}-Portable.exe"
-    },
-    "nsis": {
-      "oneClick": false,
-      "allowToChangeInstallationDirectory": true,
-      "artifactName": "Aurum-Accounts-${version}-Setup.exe"
-    },
-    "files": [
-      "main.js",
-      "preload.js",
-      "updater.js",
-      "index.html",
-      "style.css",
-      "logo.svg",
-      "icon.ico",
-      "package.json",
-      "css/**/*",
-      "js/**/*",
-      "assets/**/*"
-    ]
+    "@supabase/supabase-js": "^2.119.0"
   }
 }

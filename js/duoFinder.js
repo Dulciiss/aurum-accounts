@@ -1,6 +1,5 @@
 (function () {
-    const SUPABASE_URL = 'https://ktoszywsngizwiifttvw.supabase.co';
-    const SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_DYnMv5ogjRz-viZ_Hk9sFw_mFRDgifH';
+    const { url: SUPABASE_URL, publicKey: SUPABASE_PUBLISHABLE_KEY } = window.aurumSupabaseConfig;
     const PROFILE_STORAGE_KEY = 'aurum-accounts-aurum-match';
     const POSTS_STORAGE_KEY = 'aurum-accounts-aurum-match-posts';
     const ROLES = Object.freeze(['top', 'jungle', 'mid', 'adc', 'support']);
@@ -178,7 +177,8 @@
         initializing = (async () => {
             try {
                 if (!client) {
-                    const { createClient } = require('@supabase/supabase-js');
+                    const createClient = window.supabase && window.supabase.createClient;
+                    if (!createClient) throw new Error('Supabase browser bundle is unavailable.');
                     client = createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, {
                         auth: {
                             autoRefreshToken: true,
