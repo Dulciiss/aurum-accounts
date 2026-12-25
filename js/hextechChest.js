@@ -233,10 +233,11 @@
         let cancelled = false;
         let completed = false;
         let startedAt = performance.now();
-        let pausedAt = document.hidden ? startedAt : null;
+        const isSuspended = () => document.hidden || window.aurumAppSuspended;
+        let pausedAt = isSuspended() ? startedAt : null;
 
         function draw(now) {
-            if (cancelled || document.hidden) return;
+            if (cancelled || isSuspended()) return;
             const progress = Math.min(1, (now - startedAt) / duration);
             const eased = 1 - (1 - progress) ** 3;
             context.clearRect(0, 0, width, height);
@@ -305,10 +306,10 @@
         }
 
         function onVisibilityChange() {
-            if (document.hidden) {
+            if (isSuspended()) {
                 if (frame !== null) cancelAnimationFrame(frame);
                 frame = null;
-                pausedAt = performance.now();
+                if (pausedAt === null) pausedAt = performance.now();
             } else if (!cancelled && !completed) {
                 if (pausedAt !== null) startedAt += performance.now() - pausedAt;
                 pausedAt = null;
@@ -316,13 +317,19 @@
             }
         }
 
+        function onWindowActivity() {
+            onVisibilityChange();
+        }
+
         document.addEventListener('visibilitychange', onVisibilityChange);
-        if (!document.hidden) frame = requestAnimationFrame(draw);
+        window.addEventListener('aurum-window-activity', onWindowActivity);
+        if (!isSuspended()) frame = requestAnimationFrame(draw);
         return () => {
             cancelled = true;
             completed = true;
             if (frame !== null) cancelAnimationFrame(frame);
             document.removeEventListener('visibilitychange', onVisibilityChange);
+            window.removeEventListener('aurum-window-activity', onWindowActivity);
             context.clearRect(0, 0, width, height);
         };
     }

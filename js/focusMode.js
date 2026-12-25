@@ -73,15 +73,21 @@
     }
 
     function startTimer() {
-        if (timer === null && active && !document.hidden) timer = setInterval(publish, 1000);
+        if (timer === null && active && !document.hidden && !window.aurumAppSuspended) {
+            timer = setInterval(publish, 1000);
+        }
     }
 
     function onVisibilityChange() {
-        if (document.hidden) stopTimer();
+        if (document.hidden || window.aurumAppSuspended) stopTimer();
         else {
             startTimer();
             publish();
         }
+    }
+
+    function onWindowActivity() {
+        onVisibilityChange();
     }
 
     function updateGameState(gameState = {}) {
@@ -130,5 +136,6 @@
     }
 
     document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('aurum-window-activity', onWindowActivity);
     window.aurumFocusMode = Object.freeze({ getState, setEnabled, updateGameState });
 })();

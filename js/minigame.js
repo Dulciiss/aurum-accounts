@@ -259,7 +259,7 @@
         }
 
         function start() {
-            if (document.hidden) return;
+            if (document.hidden || window.aurumAppSuspended) return;
             if (gameOver) {
                 score = 0;
                 hazards = [];
@@ -307,7 +307,11 @@
 
         function onKeyUp(event) { keys.delete(event.key); }
         function onVisibilityChange() {
-            if (document.hidden) pause();
+            if (document.hidden || window.aurumAppSuspended) pause();
+        }
+
+        function onWindowActivity(event) {
+            if (event.detail && event.detail.suspended) pause();
         }
 
         canvas.addEventListener('pointermove', setPointer);
@@ -315,6 +319,7 @@
         document.addEventListener('keydown', onKeyDown);
         document.addEventListener('keyup', onKeyUp);
         document.addEventListener('visibilitychange', onVisibilityChange);
+        window.addEventListener('aurum-window-activity', onWindowActivity);
         onScore(score, highScore.value);
         render();
 
@@ -325,6 +330,7 @@
             document.removeEventListener('keydown', onKeyDown);
             document.removeEventListener('keyup', onKeyUp);
             document.removeEventListener('visibilitychange', onVisibilityChange);
+            window.removeEventListener('aurum-window-activity', onWindowActivity);
         }
 
         return Object.freeze({ start, pause, dispose, highScore: highScore.value });

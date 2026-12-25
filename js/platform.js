@@ -189,41 +189,20 @@
         },
 
         subscribe(channel, handler) {
-            if (channel === 'win:state') {
-                let active = true;
-                const window = tauri.window.getCurrentWindow();
-                const refresh = async () => {
-                    if (!active) return;
-                    const state = {
-                        maximized: await window.isMaximized(),
-                        fullscreen: await window.isFullscreen()
-                    };
-                    handler(state);
-                };
-                void refresh().catch(error => emitPlatformError(error, 'read window state'));
-                const unlistenResize = window.onResized(() => {
-                    void refresh().catch(error => emitPlatformError(error, 'read window state'));
-                });
-                return () => {
-                    active = false;
-                    unlistenResize.then(unlisten => unlisten()).catch(error => {
-                        emitPlatformError(error, 'unlisten window resize');
-                    });
-                };
-            }
             return listenTauri(channel, handler);
         },
 
         on(channel, handler) {
-            if (channel === 'win:state') {
-                return platform.subscribe(channel, state => handler(null, state));
-            }
             return listenTauri(channel, payload => handler(null, payload));
         },
 
         async windowState() {
             const window = tauri.window.getCurrentWindow();
-            return { maximized: await window.isMaximized(), fullscreen: await window.isFullscreen() };
+            return {
+                maximized: await window.isMaximized(),
+                fullscreen: await window.isFullscreen(),
+                minimized: await window.isMinimized()
+            };
         },
 
         startWindowDragging() {

@@ -2773,3 +2773,12 @@ body.christmas-theme button.sb-add {
     .settings-body { padding-right: 14px; padding-left: 14px; }
     .settings-foot > button { flex: 1 1 120px; }
 }
+
+html.window-suspended *,
+html.window-suspended *::before,
+html.window-suspended *::after {
+    animation-play-state: paused !important;
+    transition-duration: 0s !important;
+    -webkit-backdrop-filter: none !important;
+    backdrop-filter: none !important;
+}

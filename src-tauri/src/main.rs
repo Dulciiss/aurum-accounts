@@ -1,3 +1,5 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use keyring::Entry;
 use reqwest::{Client, Method};
 use serde::{Deserialize, Serialize};
@@ -27,6 +29,21 @@ use tauri_plugin_opener::OpenerExt;
 
 const KEYRING_SERVICE: &str = "com.leagueaccounts.app";
 const TRAY_ICON_ID: &str = "aurum-tray";
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+#[cfg(windows)]
+fn hidden_command(program: &str) -> Command {
+    use std::os::windows::process::CommandExt;
+
+    let mut command = Command::new(program);
+    command.creation_flags(CREATE_NO_WINDOW);
+    command
+}
+
+#[cfg(not(windows))]
+fn hidden_command(program: &str) -> Command {
+    Command::new(program)
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -315,7 +332,7 @@ fn locate_league_lockfile() -> Result<Option<ClientLock>, String> {
             }
         }
     }
-    let output = Command::new("powershell.exe")
+    let output = hidden_command("powershell.exe")
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -335,7 +352,7 @@ fn league_client_available() -> Result<bool, String> {
     if locate_league_lockfile()?.is_some() {
         return Ok(true);
     }
-    let output = Command::new("powershell.exe")
+    let output = hidden_command("powershell.exe")
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -661,7 +678,7 @@ fn update_tray_model(
 
 #[tauri::command]
 fn stop_riot_client() -> Result<(), String> {
-    let output = Command::new("taskkill")
+    let output = hidden_command("taskkill")
         .args([
             "/f",
             "/im",
@@ -810,7 +827,7 @@ fn run_login_flow(
             .flat_map(u16::to_le_bytes)
             .collect::<Vec<_>>(),
     );
-    let mut child = Command::new("powershell.exe")
+    let mut child = hidden_command("powershell.exe")
         .args([
             "-NoProfile",
             "-ExecutionPolicy",
@@ -1053,7 +1070,7 @@ fn league_process_ids() -> Result<Vec<u32>, String> {
         "LeagueClientUx.exe",
         "LeagueClientUX.exe",
     ] {
-        let output = Command::new("tasklist")
+        let output = hidden_command("tasklist")
             .args(["/fi", &format!("imagename eq {image}"), "/fo", "csv", "/nh"])
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -1276,7 +1293,6 @@ fn riot_installs() -> Option<Value> {
     serde_json::from_str(&fs::read_to_string(path).ok()?).ok()
 }
 
-#[cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -1417,7 +1433,8 @@ fn main() {
             ) {
                 let state = serde_json::json!({
                     "maximized": window.is_maximized().unwrap_or(false),
-                    "fullscreen": window.is_fullscreen().unwrap_or(false)
+                    "fullscreen": window.is_fullscreen().unwrap_or(false),
+                    "minimized": window.is_minimized().unwrap_or(false)
                 });
                 let _ = window.emit("win:state", state);
             }

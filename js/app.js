@@ -8,8 +8,23 @@ window.aurumPlatform.ready.then(() => {
             }
         });
 
+        let nativeWindowMinimized = false;
+
+        function syncAppActivity() {
+            const suspended = document.hidden || nativeWindowMinimized;
+            const wasSuspended = window.aurumAppSuspended === true;
+            window.aurumAppSuspended = suspended;
+            document.documentElement.classList.toggle('window-suspended', suspended);
+            if (wasSuspended !== suspended) {
+                window.dispatchEvent(new CustomEvent('aurum-window-activity', {
+                    detail: { suspended }
+                }));
+            }
+        }
+
         function syncDocumentVisibility() {
             document.documentElement.classList.toggle('document-hidden', document.hidden);
+            syncAppActivity();
         }
         document.addEventListener('visibilitychange', syncDocumentVisibility);
         syncDocumentVisibility();
@@ -557,6 +572,8 @@ window.aurumPlatform.ready.then(() => {
             if (!state) return;
             document.body.classList.toggle('maximized', !!state.maximized);
             document.body.classList.toggle('fullscreen', !!state.fullscreen);
+            nativeWindowMinimized = !!state.minimized;
+            syncAppActivity();
             refreshWindowLabels();
         }
         function refreshWindowLabels() {
@@ -1688,7 +1705,7 @@ window.aurumPlatform.ready.then(() => {
         });
         refreshHextechChestButton();
         setInterval(() => {
-            if (!document.hidden) refreshHextechChestButton();
+            if (!window.aurumAppSuspended) refreshHextechChestButton();
         }, 60 * 1000);
 
         function closeAchievements() {
@@ -5057,7 +5074,9 @@ window.aurumPlatform.ready.then(() => {
             releaseDownloadsLabel.textContent = Number.isSafeInteger(count) ? count.toLocaleString() : '—';
         };
         updateReleaseDownloadCount();
-        const publicStatsRefreshTimer = setInterval(updateReleaseDownloadCount, 15 * 60 * 1000);
+        const publicStatsRefreshTimer = setInterval(() => {
+            if (!window.aurumAppSuspended) updateReleaseDownloadCount();
+        }, 15 * 60 * 1000);
         window.addEventListener('beforeunload', () => {
             clearInterval(publicStatsRefreshTimer);
             publicStatsCleanup();
@@ -5473,8 +5492,12 @@ window.aurumPlatform.ready.then(() => {
         btnCheckUpdates.addEventListener('click', () => checkForUpdates());
 
         // Comprobación automática: al arrancar (con margen) y periódicamente
-        setTimeout(() => { if (settings.autoCheckUpdates) checkForUpdates({ silent: true }); }, 5000);
-        setInterval(() => { if (settings.autoCheckUpdates) checkForUpdates({ silent: true }); }, UPDATE_CHECK_EVERY_MS);
+        setTimeout(() => {
+            if (!window.aurumAppSuspended && settings.autoCheckUpdates) checkForUpdates({ silent: true });
+        }, 5000);
+        setInterval(() => {
+            if (!window.aurumAppSuspended && settings.autoCheckUpdates) checkForUpdates({ silent: true });
+        }, UPDATE_CHECK_EVERY_MS);
 
         // ---------- Actualización automática (intervalo configurable en Ajustes) ----------
         function getRefreshSeconds() {
@@ -5539,7 +5562,7 @@ window.aurumPlatform.ready.then(() => {
         document.getElementById('auto-refresh-box').addEventListener('click', runRefresh);
 
         setInterval(() => {
-            if (document.hidden) return;
+            if (window.aurumAppSuspended) return;
             if (isRefreshing) return;
             if (settings.autoRefresh) {
                 secondsRemaining--;
