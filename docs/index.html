@@ -459,13 +459,8 @@
             .catch(() => { /* se quedan los enlaces a la página de la release */ });
     </script>
     <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
-    <script>
-        const publicStatsScriptBase = location.protocol === 'file:'
-            ? '../js/'
-            : 'https://dulciiss.github.io/aurum-accounts/js/';
-        document.write(`<script src="${publicStatsScriptBase}supabaseConfig.js"><\/script>`);
-        document.write(`<script src="${publicStatsScriptBase}publicStats.js"><\/script>`);
-    </script>
+    <script src="./js/supabaseConfig.js"></script>
+    <script src="./js/publicStats.js"></script>
     <script>
         (() => {
             if (!window.AurumPublicStats) {
