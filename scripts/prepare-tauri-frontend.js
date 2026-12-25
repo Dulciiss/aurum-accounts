@@ -7,6 +7,7 @@ const files = ['index.html', 'style.css', 'logo.svg', 'icon.ico'];
 const directories = ['css', 'js', 'assets'];
 
 fs.mkdirSync(target, { recursive: true });
+fs.rmSync(path.join(target, 'node_modules'), { recursive: true, force: true });
 for (const file of files) {
     fs.copyFileSync(path.join(root, file), path.join(target, file));
 }
@@ -23,15 +24,7 @@ const supabaseBundle = path.join(
     'umd',
     'supabase.js'
 );
-const targetBundle = path.join(
-    target,
-    'node_modules',
-    '@supabase',
-    'supabase-js',
-    'dist',
-    'umd',
-    'supabase.js'
-);
+const targetBundle = path.join(target, 'vendor', 'supabase.js');
 fs.mkdirSync(path.dirname(targetBundle), { recursive: true });
 fs.copyFileSync(supabaseBundle, targetBundle);
 
