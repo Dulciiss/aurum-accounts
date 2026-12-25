@@ -12,6 +12,7 @@ window.aurumPlatform.ready.then(() => {
 
         function syncAppActivity() {
             const suspended = document.hidden || nativeWindowMinimized;
+            window.aurumWindowMinimized = nativeWindowMinimized;
             const wasSuspended = window.aurumAppSuspended === true;
             window.aurumAppSuspended = suspended;
             document.documentElement.classList.toggle('window-suspended', suspended);
@@ -572,7 +573,7 @@ window.aurumPlatform.ready.then(() => {
             if (!state) return;
             document.body.classList.toggle('maximized', !!state.maximized);
             document.body.classList.toggle('fullscreen', !!state.fullscreen);
-            nativeWindowMinimized = !!state.minimized;
+            if (typeof state.minimized === 'boolean') nativeWindowMinimized = state.minimized;
             syncAppActivity();
             refreshWindowLabels();
         }
@@ -2201,6 +2202,14 @@ window.aurumPlatform.ready.then(() => {
 
         let lcuPollTimer = null;
         let lcuFailures = 0;
+        function scheduleLcuPolling(delay) {
+            if (lcuPollTimer !== null) clearTimeout(lcuPollTimer);
+            lcuPollTimer = setTimeout(() => {
+                lcuPollTimer = null;
+                runLcuPolling();
+            }, delay);
+        }
+
         async function runLcuPolling() {
             const syncStatus = await syncWithGameClient();
             const phaseStatus = latestGameClientLock ? await pollGameflowPhase() : 'offline';
@@ -2214,7 +2223,8 @@ window.aurumPlatform.ready.then(() => {
                 ? Math.min(30000, 5000 * (2 ** lcuFailures))
                 : phaseStatus === 'ok' ? 5000
                     : syncStatus === 'idle' ? 10000 : 15000;
-            lcuPollTimer = setTimeout(runLcuPolling, delay);
+            const shouldThrottle = window.aurumAppSuspended && !isLoginFlowActive();
+            scheduleLcuPolling(shouldThrottle ? Math.max(delay, 60000) : delay);
         }
 
         // Siempre resuelve: { ok, status, note, body }
@@ -2253,6 +2263,16 @@ window.aurumPlatform.ready.then(() => {
         const loginBtnClose = document.getElementById('login-btn-close');
         let loginSession = null;
         let loginCredentialLookup = false;
+
+        function isLoginFlowActive() {
+            return loginCredentialLookup || !!(loginSession && loginSession.state === 'running');
+        }
+
+        window.addEventListener('aurum-window-activity', event => {
+            if (isLoginFlowActive() || lcuPollTimer === null) return;
+            if (event.detail && event.detail.suspended) scheduleLcuPolling(60000);
+            else scheduleLcuPolling(0);
+        });
 
         function buildLoginSteps() {
             const steps = settings.loginMode === 'previousWindow'
@@ -2340,6 +2360,7 @@ window.aurumPlatform.ready.then(() => {
         async function startLogin(account, opts = {}) {
             if ((loginSession && loginSession.state === 'running') || loginCredentialLookup) return;
             loginCredentialLookup = true;
+            if (lcuPollTimer !== null) scheduleLcuPolling(0);
             let password;
             try {
                 password = await getAccountPassword(account);
@@ -4463,6 +4484,7 @@ window.aurumPlatform.ready.then(() => {
             setDuoBoardStatus('');
             aurumMatchModal.style.display = 'flex';
             aurumMatchModal.setAttribute('aria-hidden', 'false');
+            initializeAurumMatch();
             syncDuoLcuFriends();
         }
 
@@ -4470,6 +4492,9 @@ window.aurumPlatform.ready.then(() => {
             closeDuoPublish();
             aurumMatchModal.style.display = 'none';
             aurumMatchModal.setAttribute('aria-hidden', 'true');
+            window.aurumDuoFinder.shutdown().catch(error => {
+                console.error('No se pudo cerrar el canal Realtime de Aurum Match:', error);
+            });
         }
 
         async function publishDuoAnnouncement(event) {
@@ -4668,14 +4693,16 @@ window.aurumPlatform.ready.then(() => {
         duoRoleFilter.addEventListener('change', renderDuoFeed);
         duoFeed.addEventListener('click', handleDuoFeedAction);
         document.getElementById('duo-refresh').addEventListener('click', syncDuoLcuFriends);
-        window.aurumDuoFinder.initialize(({ online }) => {
-            setDuoBoardStatus(online ? 'duoGlobalOnline' : 'duoOfflineMode', online ? 'success' : 'offline');
-            renderDuoFeed();
-        }).catch(error => {
-            console.error('No se pudo iniciar el tablón de Aurum Match:', error);
-            setDuoBoardStatus('duoOfflineMode', 'offline');
-            renderDuoFeed();
-        });
+        function initializeAurumMatch() {
+            return window.aurumDuoFinder.initialize(({ online }) => {
+                setDuoBoardStatus(online ? 'duoGlobalOnline' : 'duoOfflineMode', online ? 'success' : 'offline');
+                renderDuoFeed();
+            }).catch(error => {
+                console.error('No se pudo iniciar el tablón de Aurum Match:', error);
+                setDuoBoardStatus('duoOfflineMode', 'offline');
+                renderDuoFeed();
+            });
+        }
 
         function renderRankedFocusWidget(state) {
             const isActive = !!(state && state.active);
@@ -5506,8 +5533,10 @@ window.aurumPlatform.ready.then(() => {
 
         let secondsRemaining = getRefreshSeconds();
         let isRefreshing = false;
+        let lastDisplayedRefreshMinute = null;
 
         function updateTimerLabel() {
+            lastDisplayedRefreshMinute = Math.ceil(secondsRemaining / 60);
             document.getElementById('auto-refresh-box').classList.toggle('busy', isRefreshing);
             if (isRefreshing) {
                 autoRefreshTimerLabel.textContent = t('refreshing');
@@ -5564,14 +5593,17 @@ window.aurumPlatform.ready.then(() => {
         setInterval(() => {
             if (window.aurumAppSuspended) return;
             if (isRefreshing) return;
+            let shouldUpdateUi = false;
             if (settings.autoRefresh) {
                 secondsRemaining--;
                 if (secondsRemaining <= 0) {
                     runRefresh();
                     return;
                 }
+                shouldUpdateUi = secondsRemaining <= 60
+                    || Math.ceil(secondsRemaining / 60) !== lastDisplayedRefreshMinute;
             }
-            updateTimerLabel();
+            if (shouldUpdateUi) updateTimerLabel();
         }, 1000);
 
         updateTimerLabel();

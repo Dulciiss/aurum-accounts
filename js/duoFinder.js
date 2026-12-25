@@ -28,6 +28,7 @@
     let refreshHandler = null;
     let initialized = false;
     let initializing = null;
+    let active = false;
 
     function normalizeProfile(value) {
         const source = value && typeof value === 'object' && !Array.isArray(value) ? value : {};
@@ -165,13 +166,18 @@
     }
 
     function setOnline(value) {
-        online = value;
+        online = active && value;
         if (refreshHandler) refreshHandler({ online, ownerId });
     }
 
     async function initialize(onStateChange) {
         if (typeof onStateChange === 'function') refreshHandler = onStateChange;
-        if (initialized) return { online, ownerId };
+        active = true;
+        if (initialized) {
+            await loadAnnouncements();
+            subscribeRealtime();
+            return { online, ownerId };
+        }
         if (initializing) return initializing;
 
         initializing = (async () => {
@@ -199,7 +205,7 @@
                 if (!ownerId) throw new Error('Supabase no devolvió una identidad anónima válida.');
                 initialized = true;
                 await loadAnnouncements();
-                subscribeRealtime();
+                if (active) subscribeRealtime();
             } catch (error) {
                 console.error('No se pudo inicializar el tablón global de Aurum Match:', error);
                 setOnline(false);
@@ -212,18 +218,20 @@
     }
 
     function subscribeRealtime() {
-        if (!client || channel) return;
+        if (!active || !client || channel) return;
         channel = client.channel('public:duo_announcements')
             .on('postgres_changes', {
                 event: '*',
                 schema: 'public',
                 table: 'duo_announcements'
             }, () => {
+                if (!active) return;
                 loadAnnouncements().catch(error => {
                     console.error('No se pudo actualizar Aurum Match tras un cambio en tiempo real:', error);
                 });
             })
             .subscribe(status => {
+                if (!active) return;
                 if (status === 'SUBSCRIBED') {
                     setOnline(true);
                     loadAnnouncements().catch(error => {
@@ -235,6 +243,19 @@
                     setOnline(false);
                 }
             });
+    }
+
+    async function shutdown() {
+        active = false;
+        const currentChannel = channel;
+        channel = null;
+        setOnline(false);
+        if (currentChannel && client) {
+            const status = await client.removeChannel(currentChannel);
+            if (status !== 'ok') {
+                throw new Error(`Supabase no pudo cerrar el canal Aurum Match (estado: ${status}).`);
+            }
+        }
     }
 
     async function loadAnnouncements() {
@@ -388,6 +409,7 @@
     }
 
     window.addEventListener('online', () => {
+        if (!active) return;
         if (client && ownerId) {
             loadAnnouncements().catch(error => {
                 console.error('No se pudo reconectar al tablón global de Aurum Match:', error);
@@ -410,6 +432,7 @@
         getOwnerId,
         isOnline,
         initialize,
+        shutdown,
         loadAnnouncements,
         publishPost,
         renewPost,
